@@ -1,0 +1,22 @@
+[project]
+name = "reemote-cli"
+version = "0.1.0"
+description = "A minimal pyinfra-style CLI that runs deploys implemented with the reemote library"
+readme = "README.md"
+license = "EPL-2.0"
+requires-python = ">=3.14"
+dependencies = [
+    "reemote>=0.1.5",
+]
+
+[project.scripts]
+reemote = "reemote_cli.main:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
