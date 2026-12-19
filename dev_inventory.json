@@ -1,0 +1,32 @@
+[
+  {
+    "host": "dev-alma10",
+    "family": "RedHat",
+    "connection": {
+      "address": "192.168.0.121",
+      "username": "supervisor",
+      "known_hosts": null,
+      "key_path": "~/.ssh/id_ed25519"
+    }
+  },
+  {
+    "host": "dev-ubuntu26",
+    "family": "Ubuntu",
+    "connection": {
+      "address": "192.168.0.120",
+      "username": "supervisor",
+      "known_hosts": null,
+      "key_path": "~/.ssh/id_ed25519"
+    }
+  },
+  {
+    "host": "dev-alpine325",
+    "family": "Alpine",
+    "connection": {
+      "address": "192.168.0.119",
+      "username": "alpine",
+      "known_hosts": null,
+      "key_path": "~/.ssh/id_ed25519"
+    }
+  }
+]
