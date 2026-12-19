@@ -1,6 +1,258 @@
 # reemote-cli
 Command line for configuration management
 
+## Installation
+
+Install [uv](https://docs.astral.sh/uv/) first, then install `reemote-cli` as a
+uv tool so the `reemote` command is available on your `PATH`:
+
+```
+# From the git repository
+uv tool install git+https://github.com/kimjarvis/reemote-cli.git
+
+# Or from a local checkout
+uv tool install .
+```
+
+Run it without installing:
+
+```
+uvx --from git+https://github.com/kimjarvis/reemote-cli.git reemote --help
+```
+
+Or install it into an existing uv project:
+
+```
+uv add git+https://github.com/kimjarvis/reemote-cli.git
+```
+
+For development in a local checkout, install the dependencies and run from the
+project environment:
+
+```
+uv sync
+uv run reemote --help
+```
+
+## Usage
+
+```
+reemote [OPTIONS] deploy INVENTORY DEPLOY_FILE DEPLOY_FUNCTION
+reemote [OPTIONS] waves INVENTORY DEPLOY_FILE DEPLOY_FUNCTION
+reemote [OPTIONS] wave INVENTORY MODULE.WAVE
+reemote [OPTIONS] fact INVENTORY MODULE.FACT
+reemote [OPTIONS] operation INVENTORY MODULE.OPERATION
+```
+
+`reemote` manages the state of one or more servers using the
+[reemote](https://github.com/kimjarvis/reemote) library. It runs deploys and
+reusable waves and roles, gathers facts, or runs operations against an
+inventory of hosts.
+
+### Actions
+
+| Action | Description |
+| ------ | ----------- |
+| `deploy` | Run a deploy through reemote's two-phase `run` driver: plan, prompt unless `--yes`, then apply. |
+| `waves` | Run a barrier-aware role through reemote's `run_waves` driver (`--dry` is a partial preview that resolves read-only fact barriers and stops at the first barrier it cannot resolve without applying). |
+| `wave` | Run one named reusable wave from reemote's `reemote.waves` package through the `run_waves` driver, e.g. `cargo.provision` (`--dry` is a partial preview that resolves read-only fact barriers and stops at the first barrier it cannot resolve without applying). The `roles` namespace resolves directly against `reemote.roles`, e.g. `roles.apache`. |
+| `fact` | Gather one reemote fact on every inventory host and print the results as one host-keyed JSON block. Read-only: no confirmation prompt, and `--dry`/`--yes` are rejected as a usage error. |
+| `operation` | Run one reemote operation on every inventory host through the two-phase `run` driver. |
+
+### Arguments
+
+| Argument | Description |
+| -------- | ----------- |
+| `INVENTORY` | Path to an existent UTF-8 JSON inventory file in the reemote inventory format. A missing or invalid inventory is reported as `ERROR:` with exit status 1 before any host is contacted. |
+| `DEPLOY_FILE` | Python file defining the deploy or role (`deploy` and `waves`). Must be valid Python. |
+| `DEPLOY_FUNCTION` | Name of the deploy callable in `DEPLOY_FILE` (`deploy` and `waves`). Must have the deploy signature `def deploy(host: Host) -> Generator[OperationRequest]:` (or `Generator[StageItem]` for a barrier-aware role). |
+| `MODULE.FACT` | Reemote fact name (`fact`), resolved as class `FACT` in `reemote.modules.MODULE`, for example `cargo.CargoPackages`. |
+| `MODULE.OPERATION` | Reemote operation name (`operation`), resolved as an async generator function in `reemote.modules.MODULE`, for example `cargo.Packages` (snake_case `packages`; CamelCase/PascalCase names fall back to snake_case). |
+| `MODULE.WAVE` | Reusable wave name (`wave`), resolved as the wave factory `WAVE` in `reemote.waves.MODULE`, for example `cargo.provision` (`reemote.waves.cargo.provision`). The `roles` namespace resolves directly against `reemote.roles` (with a `reemote.roles.WAVE` submodule fallback), for example `roles.apache` (`reemote.roles.apache.apache`). The factory takes one `VarsSet[RoleVarsModel]` parameter and returns a per-host deploy; an `async` factory is awaited. |
+
+### Options
+
+| Option | Description |
+| ------ | ----------- |
+| `-h`, `--help` | Show the help message and exit. |
+| `--version` | Show the program version and exit. |
+| `-y`, `--yes` | Execute immediately without prompt or checking for changes (`deploy`, `waves`, `wave`, `operation`; rejected by `fact`). |
+| `--dry` | Run only the planning/preview phase; send no mutating commands (`deploy`, `waves`, `wave`, `operation`; rejected by `fact`). |
+| `-v`, `--verbose` | Increase verbosity, repeatable and cumulative like pyinfra: `-v` prints loaded facts (`[host] Loaded fact MODULE.FACT`), `-vv` adds executed commands (`[host] >>> command`, for shell commands, transfers and waits) and `-vvv` adds their stdout/stderr output. A failed command always prints its command line and output at any verbosity. Accepted by every action. |
+| `-D KEY=VALUE`, `--define KEY=VALUE` | Set a call-site role variable override (`deploy`/`waves`/`wave`) or a fact/operation parameter (`fact`/`operation`). Repeatable; split on the first `=` only; a missing `=` or empty key is a usage error (exit 2). |
+
+Verbosity is cumulative, like pyinfra's `-v`/`-vv`/`-vvv`. Trace lines are plain
+text on stderr (output lines stripped of ANSI escapes and trailing whitespace,
+so stdout keeps only the results or `fact`'s JSON block), prefixed with an
+indented `[host]`, and come from the reemote library's `trace_events` callback:
+elevated commands are printed without any askpass credential, fact lines are
+emitted when a fact finishes loading (nested and directly-read facts
+included), and a failed command always prints its command line and output at
+any verbosity, matching pyinfra's failure-output semantics. With no verbosity
+flag the trace callback is still installed but silent apart from those failed
+commands.
+
+For `deploy`/`waves`/`wave`, scalar `-D` values stay raw strings for
+the role's pydantic model; a list/tuple value must be written in a single `-D`
+using comma-separated elements, a JSON array or a parenthesized tuple, and
+repeated keys are last-wins. For `deploy`/`waves`, values are passed to the
+deploy module's `configure(inventory, overrides)` hook; a module with no hook
+or only a one-parameter `configure(inventory)` hook refuses `-D` with exit
+status 1. For `wave`, the CLI reads the wave factory's `VarsSet[Model]`
+parameter and calls `resolve_vars` directly with role name `MODULE.WAVE`.
+Thus inventory hosts may set
+per-host values under `roles[MODULE.WAVE]` (for example
+`roles["cargo.provision"]` or `roles["roles.apache"]`); model defaults apply
+when neither the inventory nor `-D` supplies a value, and `-D` overrides win
+over both.
+
+For `fact`/`operation`, `-D` values are validated and coerced against the
+callable's signature before any host is contacted. List/tuple parameters
+accept comma-separated elements (`-D packages=ripgrep,fd-find`), repeated keys
+(`-D packages=ripgrep -D packages=fd-find`, accumulating left-to-right), or a
+JSON array literal (`-D 'features=["foo", "bar"]'`); operation sequence
+values become tuples so reemote request kwargs stay hashable. `KEY=` yields an
+empty value or collection, and validation errors name the parameter without
+echoing the raw value.
+
+### Examples
+
+#### `fact`
+
+```
+reemote fact inventory.json cargo.CargoPackages
+```
+
+Gathers the `CargoPackages` fact on every inventory host and prints one
+host-keyed JSON block under `--> Fact data for: cargo.CargoPackages`, with hosts
+in inventory order. The command is read-only; on success it exits with status 0.
+
+```
+reemote fact inventory.json cargo.CargoAvailableVersion -D package=ripgrep
+```
+
+Gathers the latest published version of the `ripgrep` crate on every host and
+prints one host-keyed JSON block under `--> Fact data for: cargo.CargoAvailableVersion(ripgrep)`.
+
+```
+reemote fact inventory.json cargo.CargoPackages -vvv
+```
+
+Prints the loaded fact line (`[host] Loaded fact cargo.CargoPackages`), the
+commands the fact executed and their output to stderr, leaving the JSON result
+block on stdout.
+
+#### `operation`
+
+```
+reemote operation inventory.json cargo.Packages -D packages=ripgrep -D present=true --dry
+```
+
+Resolves `cargo.Packages` to reemote's `cargo.packages` operation, coerces the
+parameters to `packages="ripgrep"` and `present=True`, and runs only the plan
+phase. It prints the detected-changes table, reporting the package operation as
+changed (for example with reason `1 package(s) to install`) where ripgrep is
+missing, without sending mutating commands.
+
+```
+reemote operation inventory.json cargo.Packages -D packages=ripgrep -D present=true --yes
+```
+
+Runs the operation on every host without prompting: ripgrep is installed where
+it is missing (the apply log shows the `cargo install ripgrep` command),
+already-present hosts report no change, and a results summary is printed.
+
+#### `deploy`
+
+```
+reemote deploy inventory.json deploy_web.py deploy --dry
+```
+
+Loads `deploy_web.py` and its `deploy` callable, runs the prepare phase on
+every host, and prints the resulting plan without executing any mutating
+commands. On success the exit status is 0.
+
+```
+reemote deploy inventory.json deploy_web.py deploy --yes
+```
+
+Executes the deploy immediately without the confirmation prompt, applying the
+planned operations and printing the apply log with the commands sent and a
+results summary. Add `-v`, `-vv` or `-vvv` to also print to stderr the trace of
+facts loaded, commands executed and command output (failed commands are
+always shown, at any verbosity).
+
+#### `waves`
+
+```
+reemote waves inventory.json deploy_apache.py deploy --dry
+```
+
+Runs a partial preview of the barrier-aware role: read-only fact barriers are
+resolved and planning continues with their values, then the wave tree stops at
+the first barrier it cannot resolve without applying, showing those barriers
+as `unknown until run`. No mutating command is sent; on success the exit
+status is 0.
+
+```
+reemote waves inventory.json deploy_apache.py deploy -D listen_port=8080 --yes
+```
+
+Runs the role wave by wave through `run_waves`, applies the changes with
+`listen_port=8080` overriding the role variable, and prints the apply-phase
+wave tree with each wave's log lines, barrier outcomes and a results summary.
+
+#### `wave`
+
+```
+reemote wave inventory.json cargo.provision -D present=True
+```
+
+Resolves the reusable `cargo.provision` wave from reemote's `reemote.waves` package,
+reads its `VarsSet[CargoProvisionVars]` role-variable model, resolves
+`present=True` for every inventory host, and runs the wave through
+`run_waves`: it previews up to the first barrier it cannot resolve without
+applying (resolving read-only fact barriers first) and prompts unless `--yes`
+is given, then installs cargo (rustup on Ubuntu 24+, plain cargo on older
+Ubuntu, RedHat and Alpine) and prints the apply-phase wave tree and results
+summary.
+`present` defaults to
+`True` and can also be set per host in the inventory under
+`roles["cargo.provision"]`; a `-D` override wins over both.
+
+```
+reemote wave inventory.json cargo.provision -D present=False --yes
+```
+
+Removes cargo and its per-user toolchain directories from every inventory
+host without prompting, printing the apply-phase wave tree and results summary.
+
+```
+reemote wave inventory.json cargo.provision --dry
+```
+
+Runs a partial preview of the wave and prints the wave tree: read-only fact
+barriers are resolved and planning continues with their values, stopping at
+the first barrier it cannot resolve without applying, which is shown as
+`unknown until run`. No mutating command is sent; on success the exit status
+is 0.
+
+```
+reemote wave inventory.json roles.apache -D listen_port=8080 --dry
+```
+
+Runs the `roles` namespace directly against `reemote.roles`: `roles.apache`
+resolves `reemote.roles.apache.apache`, reads its `VarsSet[ApacheVars]` model
+and runs the same partial preview without an intermediate `waves` re-export.
+An `async` factory such as `roles.datadog` is awaited while building its
+deploy.
+
+See [docs/cli.md](docs/cli.md) for the complete CLI reference.
+
+Exit status is `0` on success (or when a prompt is declined), `1` on a
+reported error (printed as one `ERROR:` line on stderr), and `2` on a usage
+error.
+
 ## License & Intellectual Property
 
 ### License

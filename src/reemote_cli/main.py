@@ -3,108 +3,369 @@
 
 """Entry point of the ``reemote`` CLI.
 
-The flow mirrors pyinfra's, scaled down to reemote's two-phase model:
+The flow mirrors pyinfra's, scaled down to reemote's two drivers plus facts
+and operations:
 
 1. Parse the arguments (``cli.parse_args``).
 2. Load and validate the inventory (``inventory.load_inventory``).
-3. Load and validate the deploy callable (``deploy.load_deploy``).
-4. Execute:
+3. For ``deploy`` and ``waves``, load and validate the deploy callable
+   (``deploy.load_deploy``), which is handed the loaded inventory and the
+   parsed ``-D``/``--define`` overrides (scalar strings, or lists/tuples
+   decoded from sequence spellings) so an optional ``configure(inventory,
+   overrides)`` hook can resolve role variables (a hook failure is reported as
+   a ``DeployLoadError`` naming the file and the hook). For ``wave``, resolve
+   the named reusable wave from the ``reemote.waves`` package (or from
+   ``reemote.roles`` for the ``roles`` namespace, e.g. ``roles.apache``),
+   inspect its factory's ``VarsSet[Model]`` parameter, resolve the wave's role
+   variables from the loaded inventory's ``roles[MODULE.WAVE]`` mapping and the
+   parsed ``-D`` overrides, and call (or await) the factory to obtain the
+   per-host deploy (``waves.make_wave_deploy``) before any host is contacted.
+   For ``fact``,
+   resolve the named reemote fact and validate the ``-D`` overrides as its
+   keyword arguments (``facts.resolve_fact`` /
+   ``facts.validate_fact_parameters``) before any host is materialized or
+   contacted. For ``operation``, resolve the named reemote operation and
+   validate the ``-D`` overrides as its keyword arguments
+   (``operations.resolve_operation`` /
+   ``operations.validate_operation_parameters``), then wrap the operation in a
+   one-request deploy generator (``operations.make_operation_deploy``) that
+   yields ``OperationRequest(func=operation, kwargs=..., name=...)``.
+4. Execute through the path the arguments select:
 
-   - ``--dry``: prepare only (``run(..., dry=True)``), print the plan, exit.
-   - ``--yes``: run prepare + apply immediately, without the change check.
-   - otherwise: prepare first, print the plan as the detected changes and
+   - default (and ``operation``, whose generated deploy uses the same
+     two-phase driver): reemote's ``run`` driver (``runner.execute``);
+   - ``waves`` and ``wave``: reemote's barrier-aware ``run_waves``
+     driver (``runner.execute_waves``);
+   - ``fact``: ``reemote.gather_fact`` across every host
+     (``runner.execute_fact``), printing one host-keyed JSON block.
+
+   The deploy drivers share the same mode flow:
+
+   - ``--dry``: preview only, print it, exit.
+   - ``--yes``: run immediately, without the change check.
+   - otherwise: preview first, print it as the detected changes and
      prompt (pyinfra's "skip this step with -y"); a declined prompt exits
-     without executing, an accepted one runs prepare + apply.
+     without executing, an accepted one runs the apply pass.
+
+   The wave driver has no plan/apply split: its ``dry=True`` call resolves
+   read-only fact barriers (``preview_fact_barriers=True``) and stops each
+   host at the first barrier it cannot resolve without applying, so the
+   waves preview is labelled as partial and the prompt says so.
+
+   Every driver call also carries the ``-v``/``--verbose`` trace plumbing:
+   a ``TracePrinter`` for the parsed verbosity is passed as the runner's
+   ``on_trace`` callback (at verbosity 0 it prints nothing except failed
+   commands), which installs reemote's ``trace_events`` sink for the
+   duration of that call and prints to stderr ``-v`` fact loads, ``-vv``
+   commands (shell commands, transfers and waits) and ``-vvv`` command
+   output cumulatively, in pyinfra's plain ``[host]`` style. A failed
+   command always prints its command line and output at any verbosity,
+   matching pyinfra, and keeping stdout clean for ``fact``'s JSON block.
 
 Every step runs inside a ``try`` block in ``main`` that turns the typed
-errors -- from the CLI's own loading and from reemote's execution -- into a
-one-line ``ERROR:`` message on stderr and exit status 1. An unexpected bug
-still shows its traceback.
+errors -- from the CLI's own loading and from reemote's execution on either
+path -- into a one-line ``ERROR:`` message on stderr and exit status 1. An
+unexpected bug still shows its traceback.
 """
 
 import asyncio
+import json
 import sys
 
 from reemote import (
+    ActionInDeployError,
     CommandError,
+    ConnectionTimeoutError,
     DeployRequestError,
     DeterminismError,
     HostConnectionError,
     InventoryError,
     OperationError,
     PrivilegeError,
-    format_log,
-    format_plan,
+    RoleRecursionError,
+    RoleVarsError,
 )
 
 from reemote_cli.cli import parse_args
 from reemote_cli.deploy import load_deploy
 from reemote_cli.errors import ReemoteCliError
+from reemote_cli.facts import resolve_fact, validate_fact_parameters
 from reemote_cli.inventory import load_inventory
-from reemote_cli.runner import execute
+from reemote_cli.operations import (
+    make_operation_deploy,
+    operation_display_name,
+    resolve_operation,
+    validate_operation_parameters,
+)
+from reemote_cli.output import (
+    format_apply_log,
+    format_detected_changes,
+    format_results,
+    format_trace,
+)
+from reemote_cli.runner import execute, execute_fact, execute_waves
+from reemote_cli.waves import make_wave_deploy
 
-# The typed errors reemote raises while running a deploy: a failed or missing
-# command, an unreachable host, a privilege problem, an operation whose
-# prerequisites are missing, or a deploy body that broke the yield contract.
-# Each message already names the host and the cause, so printing it is the
-# whole report.
+# The typed errors reemote raises while running a deploy, on the two-phase
+# ``run`` path and the ``run_waves`` path alike: a failed or missing command,
+# an unreachable host, a connection timeout in a barrier action, a privilege
+# problem, an operation whose prerequisites are missing, a deploy body that
+# broke the yield contract, a role that recursed, an action called from inside
+# a deploy, or a bad role variable. Each typed error's message names the host
+# and the cause, so printing it is the whole report. Plain ``ValueError``/
+# ``TypeError`` are deliberately NOT in this tuple: role-body hard errors and
+# pydantic's ``ValidationError`` are caught only at the driver boundary in
+# ``_call_driver``, so a bug of either type in CLI-side code still surfaces as
+# a traceback.
 DEPLOY_ERRORS = (
+    ActionInDeployError,
     CommandError,
-    HostConnectionError,
-    InventoryError,
-    PrivilegeError,
-    OperationError,
+    ConnectionTimeoutError,
     DeployRequestError,
     DeterminismError,
+    HostConnectionError,
+    InventoryError,
+    OperationError,
+    PrivilegeError,
+    RoleRecursionError,
+    RoleVarsError,
 )
 
 YES_PROMPT = "Detected changes displayed above, skip this step with -y"
 
+DETECTED_CHANGES_NOTE = (
+    "    Detected changes may not include every change reemote will execute.\n"
+    "    Hidden side effects of operations may alter behaviour of future "
+    "operations,\n"
+    "    this will be shown in the results. The remote state will always be "
+    "updated\n"
+    "    to reflect the state defined by the input operations."
+)
+
+# Wave-driver headings and prompt. The wave driver has no plan/apply window,
+# so a dry run resolves read-only fact barriers and stops at the first barrier
+# it cannot resolve without applying; the wording never claims that all
+# changes were detected.
+WAVES_DRY_HEADING = (
+    "--> Preview (wave driver, --dry: resolves fact barriers; stops at the "
+    "first barrier it cannot resolve):"
+)
+WAVES_PREVIEW_HEADING = (
+    "--> Detected changes (partial preview: resolves fact barriers; stops at "
+    "the first barrier it cannot resolve):"
+)
+WAVES_PROMPT = (
+    "Partial preview displayed above (resolves fact barriers; stops at the "
+    "first barrier it cannot resolve), skip this step with -y"
+)
+WAVES_LOG_HEADING = "--> Wave tree (apply phase):"
+
 
 def confirm(message: str) -> bool:
-    """Ask the user to confirm; only an explicit ``y``/``yes`` proceeds.
+    """Ask the user to confirm in pyinfra's style, defaulting to ``no``.
 
+    The message is printed indented on its own line, then ``Execute?`` is
+    prompted with a ``(n)`` default, so only an explicit ``y``/``yes`` proceeds.
     A closed stdin (EOF) or an interrupt counts as a refusal, so a non-interactive
     run without ``--yes`` can never block or execute.
     """
+    print()
+    print(f"    {message}")
     try:
-        answer = input(f"{message} [y/N]: ")
+        answer = input("    Execute? [y/n] (n): ")
     except (EOFError, KeyboardInterrupt):
         print()
         return False
     return answer.strip().lower() in ("y", "yes")
 
 
+class TracePrinter:
+    """Trace sink printing reemote command/fact events at a verbosity level.
+
+    Installed as reemote's trace callback for the duration of a driver call
+    (``runner.execute*``'s ``on_trace``): ``-v`` prints loaded facts, ``-vv``
+    adds the executed commands and ``-vvv`` adds their output, cumulatively,
+    in pyinfra's style and plain text (no colour), on stderr so stdout stays
+    the structured result output. A failed command always prints its command
+    line and output, even at verbosity 0.
+    """
+
+    def __init__(self, verbosity: int):
+        self.verbosity = verbosity
+
+    def __call__(self, event) -> None:
+        for line in format_trace(event, self.verbosity):
+            print(line, file=sys.stderr)
+
+
+async def _call_driver(awaitable):
+    """Await a runner call, turning role-body failures into reported errors.
+
+    Role bodies (and role composition) raise plain ``ValueError``/``TypeError``
+    for their own hard failures -- e.g. an apache version probe that failed --
+    and ``resolve_vars``' pydantic ``ValidationError`` is a ``ValueError``.
+    Catching those only here, at the driver boundary, reports them as one-line
+    errors while letting a ``ValueError``/``TypeError`` bug in the CLI's own
+    loading, formatting or result handling surface as a traceback. Reemote's
+    typed execution errors are re-raised unchanged for ``main`` to handle.
+    """
+    try:
+        return await awaitable
+    except DEPLOY_ERRORS:
+        raise
+    except (ValueError, TypeError) as exc:
+        # Flatten newlines so pydantic ValidationError and other multi-line
+        # role-body failures stay one ERROR line; an empty message falls back
+        # to the exception type.
+        detail = " ".join(str(exc).split())
+        raise ReemoteCliError(detail or type(exc).__name__) from exc
+
+
 async def async_main(args) -> int:
-    """Load the inventory and the deploy, then execute; return the exit status."""
+    """Load the inventory and deploy/fact/operation/wave, then execute."""
     inventory = load_inventory(args.inventory)
-    deploy = load_deploy(args.deploy_file, args.deploy_function)
+    if args.action == "fact":
+        fact_cls = resolve_fact(args.fact_name)
+        fact_kwargs = validate_fact_parameters(
+            fact_cls, args.fact_name, args.override_items
+        )
+    elif args.action == "operation":
+        operation = resolve_operation(args.operation_name)
+        operation_kwargs = validate_operation_parameters(
+            operation, args.operation_name, args.override_items
+        )
+        deploy = make_operation_deploy(
+            operation,
+            operation_kwargs,
+            operation_display_name(args.operation_name),
+        )
+    elif args.action == "wave":
+        deploy = await make_wave_deploy(
+            args.wave_name, inventory, args.overrides
+        )
+    else:
+        deploy = load_deploy(
+            args.deploy_file, args.deploy_function, inventory, args.overrides
+        )
 
-    print(f"== Inventory loaded from {args.inventory} ==")
-    print(", ".join(entry["host"] for entry in inventory))
+    if args.action == "fact":
+        return await fact_flow(inventory, fact_cls, fact_kwargs, args)
+    if args.action in ("waves", "wave"):
+        return await waves_flow(inventory, deploy, args)
+    return await run_flow(inventory, deploy, args)
 
+
+async def fact_flow(
+    inventory: list[dict], fact_cls: type, fact_kwargs: dict, args
+) -> int:
+    """Gather ``fact_cls`` on every host and print one host-keyed JSON block.
+
+    A single heading (``--> Fact data for: MODULE.FACT``, with the validated
+    parameter values in parentheses when any were supplied) is followed by one
+    JSON object mapping each host name to its result in inventory order,
+    rendered with ``json.dumps(..., indent=4)``. Non-JSON-native values are
+    rendered with ``str`` rather than failing the whole run after the fact was
+    already gathered. Verbosity trace lines go to stderr, so stdout remains
+    just the heading and the JSON block.
+    """
+    trace = TracePrinter(getattr(args, "verbosity", 0))
+    results = await _call_driver(
+        execute_fact(inventory, fact_cls, fact_kwargs, on_trace=trace)
+    )
+    label = args.fact_name
+    if fact_kwargs:
+        values = ", ".join(str(value) for value in fact_kwargs.values())
+        label = f"{label}({values})"
+    host_results = {
+        entry["host"]: results[entry["host"]] for entry in inventory
+    }
+    print(f"--> Fact data for: {label}")
+    print(json.dumps(host_results, indent=4, default=str))
+    return 0
+
+
+def _print_detected_changes(plans) -> None:
+    """Print the pyinfra-style detected-changes table and explanatory note."""
+    print("--> Detected changes:")
+    print(format_detected_changes(plans))
+    print()
+    print(DETECTED_CHANGES_NOTE)
+
+
+async def run_flow(inventory: list[dict], deploy, args) -> int:
+    """Execute ``deploy`` through the two-phase ``run`` driver."""
+    trace = TracePrinter(getattr(args, "verbosity", 0))
     if args.dry:
         # Prepare only, in planning mode: no command that mutates a host is
         # sent, and reemote returns no apply-phase report.
-        plans, _, _ = await execute(inventory, deploy, dry=True)
-        print("\n== Plan (prepare phase, --dry) ==")
-        print(format_plan(plans))
+        plans, _, _ = await _call_driver(
+            execute(inventory, deploy, dry=True, on_trace=trace)
+        )
+        _print_detected_changes(plans)
         return 0
 
     if not args.yes:
-        # pyinfra's change detection: show the plan, then ask. A declined
-        # prompt exits cleanly -- nothing was executed.
-        plans, _, _ = await execute(inventory, deploy, dry=True)
-        print("\n== Detected changes: ==")
-        print(format_plan(plans))
+        # pyinfra's change detection: show the plans table, then ask. A
+        # declined prompt exits cleanly -- nothing was executed.
+        plans, _, _ = await _call_driver(
+            execute(inventory, deploy, dry=True, on_trace=trace)
+        )
+        _print_detected_changes(plans)
         if not confirm(YES_PROMPT):
             print("Aborted: no changes were executed.")
             return 0
+    else:
+        print("--> Skipping change detection")
 
-    plans, report, _ = await execute(inventory, deploy)
-    print("\n== Run log (apply phase) ==")
+    plans, report, _ = await _call_driver(
+        execute(inventory, deploy, on_trace=trace)
+    )
     if report is not None:
-        print(format_log(report))
+        print(format_apply_log(report))
+    print("\n--> Results:")
+    if report is not None:
+        print(format_results(report))
+    return 0
+
+
+async def waves_flow(inventory: list[dict], deploy, args) -> int:
+    """Execute ``deploy`` through the barrier-aware ``run_waves`` driver."""
+    trace = TracePrinter(getattr(args, "verbosity", 0))
+    if args.dry:
+        # Partial preview: read-only fact barriers are resolved so planning
+        # continues with their values, and each host stops at the first
+        # barrier it cannot resolve without applying (marked unknown). No
+        # command that mutates a host is sent.
+        report, _ = await _call_driver(
+            execute_waves(inventory, deploy, dry=True, on_trace=trace)
+        )
+        print(WAVES_DRY_HEADING)
+        print(report.tree())
+        return 0
+
+    if not args.yes:
+        # The preview is partial by nature (it resolves fact barriers and
+        # stops at the first barrier it cannot resolve without applying), and
+        # the apply pass starts from wave 0 again -- it is not a
+        # determinism-checked plan. Label it honestly before asking.
+        report, _ = await _call_driver(
+            execute_waves(inventory, deploy, dry=True, on_trace=trace)
+        )
+        print(WAVES_PREVIEW_HEADING)
+        print(report.tree())
+        if not confirm(WAVES_PROMPT):
+            print("Aborted: no changes were executed.")
+            return 0
+    else:
+        print("--> Skipping change detection")
+
+    report, _ = await _call_driver(
+        execute_waves(inventory, deploy, on_trace=trace)
+    )
+    print(WAVES_LOG_HEADING)
+    print(report.tree())
+    print("\n--> Results:")
+    print(format_results(report.merged()))
     return 0
 
 

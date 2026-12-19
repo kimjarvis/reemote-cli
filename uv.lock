@@ -496,8 +496,8 @@ wheels = [
 
 [[package]]
 name = "reemote"
-version = "0.1.5"
-source = { registry = "https://pypi.org/simple" }
+version = "0.1.6"
+source = { editable = "../reemote" }
 dependencies = [
     { name = "asyncssh" },
     { name = "distro" },
@@ -505,9 +505,37 @@ dependencies = [
     { name = "pydantic" },
     { name = "zensical" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1d/b0/5519e1730e187ba69567aafe617909423cbb3fc3c0a5c7a32e9722771c90/reemote-0.1.5.tar.gz", hash = "sha256:3e7fc8df3545846a744cee3b0143c8ec091debc8893e135e35421d1754174f5e", size = 1651302, upload-time = "2026-12-12T18:00:47.403Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/d9/10/66576e00a3d6e826a44c78eb5deffd267ace91b285328ffd22ffac5c4a5f/reemote-0.1.5-py3-none-any.whl", hash = "sha256:eb9f7f6d1607cd2aa441c411be95a6129d9d8a526a83af07937c83a4f5350224", size = 1841272, upload-time = "2026-12-12T18:00:44.41Z" },
+
+[package.optional-dependencies]
+templates = [
+    { name = "jinja2" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "asyncssh", specifier = ">=2.24.1" },
+    { name = "distro", specifier = ">=1.6,<2" },
+    { name = "jinja2", marker = "extra == 'templates'", specifier = ">=3.1" },
+    { name = "packaging", specifier = ">=24.0" },
+    { name = "pydantic", specifier = ">=2.14.1" },
+    { name = "pyyaml", marker = "extra == 'templates'", specifier = ">=6" },
+    { name = "zensical", specifier = ">=0.1.5" },
+]
+provides-extras = ["templates"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "jinja2", specifier = ">=3.1.6" },
+    { name = "pytest", specifier = ">=9.1.1" },
+    { name = "pytest-asyncio", specifier = ">=1.4.0" },
+    { name = "pyyaml", specifier = ">=6.0.2" },
+    { name = "ruff", specifier = ">=0.17.2" },
+]
+docs = [
+    { name = "mkdocs-material", specifier = ">=9.8.0" },
+    { name = "mkdocstrings", extras = ["python"], specifier = ">=1.0.8" },
+    { name = "ruff", specifier = ">=0.9.0" },
 ]
 
 [[package]]
@@ -515,19 +543,23 @@ name = "reemote-cli"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "reemote" },
+    { name = "reemote", extra = ["templates"] },
 ]
 
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
 ]
+docs = [
+    { name = "zensical" },
+]
 
 [package.metadata]
-requires-dist = [{ name = "reemote", specifier = ">=0.1.5" }]
+requires-dist = [{ name = "reemote", extras = ["templates"], editable = "../reemote" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8.0" }]
+docs = [{ name = "zensical", specifier = ">=0.1.5" }]
 
 [[package]]
 name = "tomli"

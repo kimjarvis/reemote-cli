@@ -3,8 +3,10 @@
 
 """Shared fixtures for the reemote-cli test suite.
 
-The suite is offline: no test contacts a host. The only seam that would touch
-the network, ``reemote_cli.runner.execute``, is stubbed in the ``main`` tests.
+The suite is offline: no test contacts a host. The only seams that would
+touch the network, ``reemote_cli.runner.execute``,
+``reemote_cli.runner.execute_waves`` and ``reemote_cli.runner.execute_fact``,
+are stubbed in the ``main`` tests.
 """
 
 import json

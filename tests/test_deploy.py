@@ -107,6 +107,683 @@ def test_future_annotations_string_is_accepted(tmp_path):
     assert callable(deploy)
 
 
+def test_stage_item_annotation_is_accepted(tmp_path):
+    # A barrier-aware role yields StageItem (requests and barriers), and its
+    # deploy callable must pass validation just like a plain deploy.
+    path = tmp_path / "role_deploy.py"
+    path.write_text(
+        "from collections.abc import Generator\n"
+        "from reemote import Host, StageItem\n\n\n"
+        "def deploy(host: Host) -> Generator[StageItem]:\n    yield None\n",
+        encoding="utf-8",
+    )
+    deploy = load_deploy(path, "deploy")
+    assert callable(deploy)
+
+
+def test_configure_hook_receives_inventory(tmp_path):
+    # A role deploy module defines configure(inventory) to resolve its VarsSet
+    # from the CLI-loaded inventory before the deploy callable runs.
+    path = tmp_path / "hooked_deploy.py"
+    path.write_text(
+        "ROLE_VARS = None\n\n\n"
+        "def configure(inventory):\n"
+        "    global ROLE_VARS\n"
+        "    ROLE_VARS = [entry['host'] for entry in inventory]\n\n\n"
+        "def deploy(host):\n"
+        "    assert ROLE_VARS == ['ubuntu26']\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    deploy = load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    assert list(deploy(None)) == [None]
+
+
+def test_configure_hook_receives_overrides(tmp_path):
+    # A two-parameter hook receives the parsed -D/--define raw-string dict.
+    path = tmp_path / "overrides_hook.py"
+    path.write_text(
+        "SEEN = None\n\n\n"
+        "def configure(inventory, overrides):\n"
+        "    global SEEN\n"
+        "    SEEN = (inventory, overrides)\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    inventory = [{"host": "ubuntu26"}]
+    overrides = {"listen_port": "8080", "api_key": "secretkey"}
+    deploy = load_deploy(path, "deploy", inventory, overrides)
+    assert deploy.__globals__["SEEN"] == (inventory, overrides)
+
+
+def test_configure_hook_receives_decoded_list_and_tuple_overrides(tmp_path):
+    path = tmp_path / "sequence_overrides.py"
+    path.write_text(
+        "SEEN = None\n\n\n"
+        "def configure(inventory, overrides):\n"
+        "    global SEEN\n"
+        "    SEEN = overrides\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    deploy = load_deploy(
+        path,
+        "deploy",
+        [{"host": "ubuntu26"}],
+        {
+            "mods_enabled": "rewrite,ssl",
+            "pair": "(a,b)",
+            "ports": "[80, 443]",
+            "scalar": "8080",
+        },
+    )
+    assert deploy.__globals__["SEEN"] == {
+        "mods_enabled": ["rewrite", "ssl"],
+        "pair": ("a", "b"),
+        "ports": [80, 443],
+        "scalar": "8080",
+    }
+
+
+def test_configure_hook_decodes_empty_sequences_escapes_and_invalid_json(tmp_path):
+    path = tmp_path / "sequence_overrides.py"
+    path.write_text(
+        "SEEN = None\n\n\n"
+        "def configure(inventory, overrides):\n"
+        "    global SEEN\n"
+        "    SEEN = overrides\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    deploy = load_deploy(
+        path,
+        "deploy",
+        [{"host": "ubuntu26"}],
+        {
+            "empty_list": "[]",
+            "empty_tuple": "()",
+            "escaped": r"a\,b,c\\d",
+            "invalid_json": "[not json]",
+            "single_tuple": "(ssl, )",
+        },
+    )
+    assert deploy.__globals__["SEEN"] == {
+        "empty_list": [],
+        "empty_tuple": (),
+        "escaped": ["a,b", "c\\d"],
+        "invalid_json": "[not json]",
+        "single_tuple": ("ssl",),
+    }
+
+
+def test_configure_hook_leaves_predecoded_sequences_unchanged(tmp_path):
+    path = tmp_path / "sequence_overrides.py"
+    path.write_text(
+        "SEEN = None\n\n\n"
+        "def configure(inventory, overrides):\n"
+        "    global SEEN\n"
+        "    SEEN = overrides\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    overrides = {"mods_enabled": ["rewrite", "ssl"], "pair": ("a", "b")}
+    deploy = load_deploy(path, "deploy", [{"host": "ubuntu26"}], overrides)
+    seen = deploy.__globals__["SEEN"]
+    assert seen == overrides
+    assert seen is not overrides
+
+
+def test_configure_hook_accepts_decoded_sequence_for_role_model(tmp_path):
+    path = tmp_path / "apache_sequence.py"
+    path.write_text(
+        "from reemote.roles import ApacheVars\n\n"
+        "SEEN = None\n\n\n"
+        "def configure(inventory, overrides):\n"
+        "    global SEEN\n"
+        "    SEEN = ApacheVars.model_validate(overrides)\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    deploy = load_deploy(
+        path,
+        "deploy",
+        [{"host": "ubuntu26"}],
+        {"mods_enabled": "rewrite,ssl", "mods_disabled": "(autoindex,status)"},
+    )
+    seen = deploy.__globals__["SEEN"]
+    assert seen.mods_enabled == ("rewrite", "ssl")
+    assert seen.mods_disabled == ("autoindex", "status")
+
+
+def test_configure_hook_gets_empty_overrides_when_none_supplied(tmp_path):
+    path = tmp_path / "overrides_hook.py"
+    path.write_text(
+        "SEEN = None\n\n\n"
+        "def configure(inventory, overrides):\n"
+        "    global SEEN\n"
+        "    SEEN = overrides\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    deploy = load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    assert deploy.__globals__["SEEN"] == {}
+
+
+def test_configure_hook_mutating_overrides_does_not_touch_caller_dict(tmp_path):
+    path = tmp_path / "mutating_hook.py"
+    path.write_text(
+        "def configure(inventory, overrides):\n"
+        "    overrides['injected'] = '1'\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    overrides = {"listen_port": "8080"}
+    load_deploy(path, "deploy", [{"host": "ubuntu26"}], overrides)
+    assert overrides == {"listen_port": "8080"}
+
+
+def test_configure_hook_one_parameter_refuses_overrides(tmp_path):
+    path = tmp_path / "one_arg_hook.py"
+    path.write_text(
+        "def configure(inventory):\n"
+        "    pass\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        DeployValidationError, match="overrides cannot be passed"
+    ) as excinfo:
+        load_deploy(
+            path, "deploy", [{"host": "ubuntu26"}], {"listen_port": "8080"}
+        )
+    message = str(excinfo.value)
+    assert "def configure(inventory, overrides):" in message
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_plain_deploy_refuses_overrides(tmp_path):
+    path = tmp_path / "plain_deploy.py"
+    path.write_text(
+        "def deploy(host):\n    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="defines no") as excinfo:
+        load_deploy(
+            path, "deploy", [{"host": "ubuntu26"}], {"listen_port": "8080"}
+        )
+    assert "def configure(inventory, overrides):" in str(excinfo.value)
+
+
+def test_configure_hook_is_optional(tmp_path):
+    path = tmp_path / "plain_deploy.py"
+    path.write_text(
+        "def deploy(host):\n    yield None\n",
+        encoding="utf-8",
+    )
+    deploy = load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    assert list(deploy(None)) == [None]
+
+
+def test_configure_hook_may_define_the_named_deploy(tmp_path):
+    # The hook runs before lookup and validation, so it may define the deploy
+    # callable itself (e.g. build a role deploy from resolve_vars).
+    path = tmp_path / "defining_hook.py"
+    path.write_text(
+        "def configure(inventory):\n"
+        "    global deploy\n"
+        "    def deploy(host):\n"
+        "        yield 'hooked'\n",
+        encoding="utf-8",
+    )
+    deploy = load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    assert list(deploy(None)) == ["hooked"]
+
+
+def test_configure_hook_may_rebind_the_named_deploy(tmp_path):
+    path = tmp_path / "rebinding_hook.py"
+    path.write_text(
+        "def configure(inventory):\n"
+        "    global deploy\n"
+        "    def deploy(host):\n"
+        "        yield 'hooked'\n\n\n"
+        "def deploy(host):\n"
+        "    yield 'original'\n",
+        encoding="utf-8",
+    )
+    deploy = load_deploy(path, "deploy", [])
+    assert list(deploy(None)) == ["hooked"]
+
+
+def test_configure_hook_defined_deploy_is_still_validated(tmp_path):
+    # A deploy created by the hook is validated like any other.
+    path = tmp_path / "bad_hooked.py"
+    path.write_text(
+        "def configure(inventory):\n"
+        "    global deploy\n"
+        "    deploy = 42\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="not callable"):
+        load_deploy(path, "deploy", [])
+
+
+def test_configure_hook_non_callable_is_refused(tmp_path):
+    path = tmp_path / "bad_hook.py"
+    path.write_text(
+        "configure = 42\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="not callable") as excinfo:
+        load_deploy(path, "deploy", [])
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "def configure():\n    pass\n",
+        "def configure(inventory, overrides, extra):\n    pass\n",
+        "def configure(*inventory):\n    pass\n",
+        "def configure(**inventory):\n    pass\n",
+        "def configure(*, inventory):\n    pass\n",
+    ],
+)
+def test_configure_hook_bad_signature_is_refused(tmp_path, definition):
+    path = tmp_path / "bad_hook.py"
+    path.write_text(
+        definition + "\n\ndef deploy(host):\n    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="configure") as excinfo:
+        load_deploy(path, "deploy", [])
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_hook_requires_inventory(tmp_path):
+    path = tmp_path / "hooked_deploy.py"
+    path.write_text(
+        "def configure(inventory):\n"
+        "    pass\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="without one") as excinfo:
+        load_deploy(path, "deploy")
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_hook_with_overrides_requires_inventory(tmp_path):
+    path = tmp_path / "hooked_deploy.py"
+    path.write_text(
+        "def configure(inventory, overrides):\n"
+        "    pass\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="without one") as excinfo:
+        load_deploy(path, "deploy", overrides={"listen_port": "8080"})
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_none_is_treated_as_absent(tmp_path):
+    path = tmp_path / "none_hook.py"
+    path.write_text(
+        "configure = None\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    deploy = load_deploy(path, "deploy")  # no inventory needed
+    assert list(deploy(None)) == [None]
+
+
+def test_configure_hook_rejects_async_function(tmp_path):
+    path = tmp_path / "async_hook.py"
+    path.write_text(
+        "async def configure(inventory):\n"
+        "    pass\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="synchronous") as excinfo:
+        load_deploy(path, "deploy", [])
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_hook_rejects_generator_function(tmp_path):
+    path = tmp_path / "gen_hook.py"
+    path.write_text(
+        "def configure(inventory):\n"
+        "    yield inventory\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="generator") as excinfo:
+        load_deploy(path, "deploy", [])
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_hook_callable_object_works(tmp_path):
+    path = tmp_path / "callable_hook.py"
+    path.write_text(
+        "SEEN = None\n\n"
+        "class Cfg:\n"
+        "    def __call__(self, inventory, overrides):\n"
+        "        global SEEN\n"
+        "        SEEN = (inventory, overrides)\n\n"
+        "configure = Cfg()\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    inventory = [{"host": "ubuntu26"}]
+    overrides = {"listen_port": "8080"}
+    deploy = load_deploy(path, "deploy", inventory, overrides)
+    assert deploy.__globals__["SEEN"] == (inventory, overrides)
+
+
+def test_configure_hook_async_callable_object_is_refused(tmp_path):
+    path = tmp_path / "async_callable_hook.py"
+    path.write_text(
+        "class Cfg:\n"
+        "    async def __call__(self, inventory, overrides):\n"
+        "        pass\n\n"
+        "configure = Cfg()\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="synchronous") as excinfo:
+        load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_hook_generator_callable_object_is_refused(tmp_path):
+    path = tmp_path / "gen_callable_hook.py"
+    path.write_text(
+        "class Cfg:\n"
+        "    def __call__(self, inventory, overrides):\n"
+        "        yield inventory\n\n"
+        "configure = Cfg()\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="synchronous") as excinfo:
+        load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    message = str(excinfo.value)
+    assert "generator" in message and "configure = None" in message
+
+
+def test_configure_hook_multiline_error_is_flattened(tmp_path):
+    path = tmp_path / "multiline_hook.py"
+    path.write_text(
+        "def configure(inventory, overrides):\n"
+        "    raise ValueError('first line\\nsecond line')\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployLoadError, match="first line second line") as excinfo:
+        load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    message = str(excinfo.value)
+    assert "\n" not in message
+    assert "configure()" in message
+
+
+def test_configure_hook_empty_message_error_uses_exception_type(tmp_path):
+    path = tmp_path / "empty_hook.py"
+    path.write_text(
+        "def configure(inventory, overrides):\n"
+        "    raise AssertionError()\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployLoadError) as excinfo:
+        load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    message = str(excinfo.value)
+    assert "\n" not in message
+    assert message.endswith(": AssertionError")
+
+
+def test_configure_hook_error_preserves_internal_spacing(tmp_path):
+    path = tmp_path / "spaced_hook.py"
+    path.write_text(
+        "def configure(inventory, overrides):\n"
+        "    raise ValueError('bad  value')\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployLoadError) as excinfo:
+        load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    assert "bad  value" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "method_source",
+    [
+        "    async def __call__(self, inventory, overrides):\n        pass\n",
+        "    def __call__(self, inventory, overrides):\n        yield inventory\n",
+    ],
+)
+def test_configure_hook_partial_callable_object_is_refused(
+    tmp_path, method_source
+):
+    path = tmp_path / "partial_callable_hook.py"
+    path.write_text(
+        "import functools\n\n"
+        "class Cfg:\n"
+        + method_source
+        + "\nconfigure = functools.partial(Cfg())\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="synchronous") as excinfo:
+        load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_hook_staticmethod_async_function_is_refused(tmp_path):
+    path = tmp_path / "staticmethod_async_hook.py"
+    path.write_text(
+        "async def _configure(inventory, overrides):\n"
+        "    pass\n\n"
+        "configure = staticmethod(_configure)\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="synchronous") as excinfo:
+        load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_hook_sync_staticmethod_works(tmp_path):
+    path = tmp_path / "staticmethod_sync_hook.py"
+    path.write_text(
+        "SEEN = None\n\n"
+        "def _configure(inventory, overrides):\n"
+        "    global SEEN\n"
+        "    SEEN = (inventory, overrides)\n\n"
+        "configure = staticmethod(_configure)\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    inventory = [{"host": "ubuntu26"}]
+    overrides = {"listen_port": "8080"}
+    deploy = load_deploy(path, "deploy", inventory, overrides)
+    assert deploy.__globals__["SEEN"] == (inventory, overrides)
+
+
+def test_configure_hook_class_with_sync_init_is_accepted(tmp_path):
+    path = tmp_path / "class_hook.py"
+    path.write_text(
+        "SEEN = None\n\n"
+        "class Cfg:\n"
+        "    def __init__(self, inventory, overrides):\n"
+        "        global SEEN\n"
+        "        SEEN = (inventory, overrides)\n\n"
+        "    async def __call__(self, inventory, overrides):\n"
+        "        pass\n\n"
+        "configure = Cfg\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    inventory = [{"host": "ubuntu26"}]
+    overrides = {"listen_port": "8080"}
+    deploy = load_deploy(path, "deploy", inventory, overrides)
+    assert deploy.__globals__["SEEN"] == (inventory, overrides)
+
+
+@pytest.mark.parametrize(
+    "inner_source",
+    [
+        "async def _inner(inventory, overrides):\n    pass\n",
+        "def _inner(inventory, overrides):\n    yield inventory\n",
+    ],
+)
+def test_configure_hook_wrapped_async_or_generator_is_refused(
+    tmp_path, inner_source
+):
+    path = tmp_path / "wrapped_hook.py"
+    path.write_text(
+        "import functools\n\n"
+        + inner_source
+        + "\n"
+        "def _wrapper(func):\n"
+        "    @functools.wraps(func)\n"
+        "    def wrapped(*args, **kwargs):\n"
+        "        return func(*args, **kwargs)\n"
+        "    return wrapped\n\n"
+        "configure = _wrapper(_inner)\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="synchronous") as excinfo:
+        load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_hook_nested_callable_attribute_is_refused(tmp_path):
+    path = tmp_path / "nested_callable_hook.py"
+    path.write_text(
+        "class AsyncCall:\n"
+        "    async def __call__(self, inventory, overrides):\n"
+        "        pass\n\n"
+        "class Cfg:\n"
+        "    __call__ = AsyncCall()\n\n"
+        "configure = Cfg()\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="synchronous") as excinfo:
+        load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_hook_classmethod_descriptor_is_not_callable(tmp_path):
+    path = tmp_path / "classmethod_descriptor_hook.py"
+    path.write_text(
+        "class Cfg:\n"
+        "    @classmethod\n"
+        "    def configure(cls, inventory, overrides):\n"
+        "        pass\n\n"
+        "configure = Cfg.__dict__['configure']\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployValidationError, match="not callable") as excinfo:
+        load_deploy(path, "deploy", [{"host": "ubuntu26"}])
+    message = str(excinfo.value)
+    assert "reserved" in message and "configure = None" in message
+
+
+def test_configure_hook_bound_classmethod_works(tmp_path):
+    path = tmp_path / "bound_classmethod_hook.py"
+    path.write_text(
+        "SEEN = None\n\n"
+        "class Cfg:\n"
+        "    @classmethod\n"
+        "    def configure(cls, inventory, overrides):\n"
+        "        global SEEN\n"
+        "        SEEN = (inventory, overrides)\n\n"
+        "configure = Cfg.configure\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    inventory = [{"host": "ubuntu26"}]
+    overrides = {"listen_port": "8080"}
+    deploy = load_deploy(path, "deploy", inventory, overrides)
+    assert deploy.__globals__["SEEN"] == (inventory, overrides)
+
+
+def test_configure_hook_error_is_wrapped_naming_file_and_hook(tmp_path):
+    path = tmp_path / "raising_hook.py"
+    path.write_text(
+        "def configure(inventory):\n"
+        "    raise ValueError('bad role variable')\n\n\n"
+        "def deploy(host):\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DeployLoadError, match="bad role variable") as excinfo:
+        load_deploy(path, "deploy", [])
+    assert "configure()" in str(excinfo.value)
+    assert str(path) in str(excinfo.value)
+
+
+def test_hooked_role_deploy_accepts_stage_item_annotation(tmp_path):
+    path = tmp_path / "hooked_role.py"
+    path.write_text(
+        "from collections.abc import Generator\n"
+        "from reemote import Host, StageItem\n\n"
+        "SEEN = []\n\n\n"
+        "def configure(inventory):\n"
+        "    SEEN.append(inventory)\n\n\n"
+        "def deploy(host: Host) -> Generator[StageItem]:\n"
+        "    yield None\n",
+        encoding="utf-8",
+    )
+    inventory = [{"host": "ubuntu26"}]
+    deploy = load_deploy(path, "deploy", inventory)
+    assert deploy.__globals__["SEEN"] == [inventory]
+    assert list(deploy(None)) == [None]
+
+
 def test_callable_object_is_accepted(tmp_path):
     path = tmp_path / "deploy.py"
     path.write_text(
