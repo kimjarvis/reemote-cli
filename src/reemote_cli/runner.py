@@ -14,7 +14,7 @@ callback and, when given, runs the driver inside ``reemote.trace_events`` so
 it receives the command/fact trace events for that call (the ``-v``/``-vv``/
 ``-vvv`` verbosity plumbing). Keeping the calls in their own module (rather
 than inside ``main``) is what lets the pytest suite stub the drivers and test
-the CLI's ``--dry``/``--yes``/``waves``/prompt/fact behaviour without touching
+the CLI's ``--dry``/``--yes``/``wave``/``local``/prompt/fact behaviour without touching
 the network.
 """
 

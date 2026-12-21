@@ -4,8 +4,8 @@
 """Parsing helpers for ``-D``/``--define`` override value syntax.
 
 Both the fact parameter path (which knows each parameter's annotation) and the
-deploy/waves path (which passes a mapping to the deploy module's ``configure``
-hook) share the comma-separated element splitter. Deploy/waves overrides have
+wave/local path (which passes a decoded mapping to ``resolve_vars``) share
+the comma-separated element splitter. Wave/local overrides have
 no signature to inspect at parse time, so their values are decoded by explicit
 syntax instead: a valid JSON array becomes a list, a parenthesized Python or
 bare tuple becomes a tuple, and a value with unescaped comma(s) becomes a list
@@ -49,7 +49,7 @@ def split_elements(raw: str) -> list[str]:
 
 
 def decode_override_value(raw: str) -> str | list | tuple:
-    """Decode one raw ``-D`` value for deploy/waves into a scalar or sequence.
+    """Decode one raw ``-D`` value for wave/local into a scalar or sequence.
 
     Explicit sequence spellings are decoded; anything else is returned as the
     raw string unchanged (including the empty string and ``KEY=``). A valid

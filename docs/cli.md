@@ -1,30 +1,31 @@
 # The reemote CLI
 
-`reemote` runs deploys and reusable waves and roles implemented with the
-reemote library against an inventory of hosts, gathers a reemote fact on every
-host, or runs one reemote operation on every host. It is modelled on the
-pyinfra CLI and supports only a small subset of its parameters.
+`reemote` runs reusable waves and roles, and waves defined in local
+Python files, implemented with the reemote library against an inventory of
+hosts, gathers a reemote fact on every host, or runs one reemote operation on
+every host. It is modelled on the pyinfra CLI and supports only a small subset
+of its parameters.
 
 ## Usage
 
 ```
-reemote [OPTIONS] ACTION INVENTORY DEPLOY_FILE DEPLOY_FUNCTION
 reemote [OPTIONS] wave INVENTORY MODULE.WAVE
+reemote [OPTIONS] local INVENTORY LOCAL_FILE LOCAL_WAVE
 reemote [OPTIONS] fact INVENTORY MODULE.FACT
 reemote [OPTIONS] operation INVENTORY MODULE.OPERATION
 ```
 
-- `ACTION` -- action keyword: `deploy` runs the default two-phase `run`
-  driver, `waves` runs a barrier-aware role through the wave driver
-  (`run_waves`), `wave` runs one named reusable wave from the top-level
-  `reemote.waves` package (or directly from `reemote.roles` for the `roles`
-  namespace) through the same wave driver, `fact` gathers one reemote fact on
-  every host, and `operation` runs one reemote operation on every host.
+- `ACTION` -- action keyword: `wave` runs one named reusable wave from the
+  top-level `reemote.waves` package (or directly from `reemote.roles` for the
+  `roles` namespace) through the wave driver (`run_waves`), `local` runs one
+  wave from a local Python file through the same wave driver, `fact` gathers
+  one reemote fact on every host, and `operation` runs one reemote operation
+  on every host through the two-phase `run` driver.
 - `INVENTORY` -- path to a JSON file in the reemote inventory format.
-- `DEPLOY_FILE` -- path to a Python file containing the deploy (`deploy` and
-  `waves` only).
-- `DEPLOY_FUNCTION` -- name of the deploy callable in `DEPLOY_FILE` (`deploy`
-  and `waves` only).
+- `LOCAL_FILE` -- for `local`, the path to a Python file containing a wave
+  and its pydantic variables class.
+- `LOCAL_WAVE` -- for `local`, the name of the wave in `LOCAL_FILE`, such as
+  `hello`; it is also the inventory `roles` key.
 - `MODULE.WAVE` -- for `wave`, the reusable wave name, such as
   `cargo.provision` (resolved as the factory `provision` in
   `reemote.waves.cargo`) or `roles.apache` (resolved as the factory `apache` in
@@ -34,18 +35,19 @@ reemote [OPTIONS] operation INVENTORY MODULE.OPERATION
 - `MODULE.OPERATION` -- for `operation`, the reemote operation name, such as
   `cargo.Packages`.
 - `-D KEY=VALUE` / `--define KEY=VALUE` -- set a call-site role variable
-  override (`deploy`, `waves` and `wave`) or a fact/operation parameter (`fact`
-  and `operation`); repeatable. Last-wins for `deploy`/`waves`/`wave` and
-  scalar parameters. For `deploy`, `waves` and `wave`, list/tuple values use
-  comma-separated elements, a JSON array or a parenthesized tuple; `wave`
-  passes the decoded mapping directly to `resolve_vars` (under
-  `MODULE.WAVE`); fact and operation list/tuple parameters accumulate
-  repeated occurrences.
+  override (`wave` and `local`) or a fact/operation parameter (`fact` and
+  `operation`); repeatable. Last-wins for `wave`/`local` and scalar
+  parameters. For `wave` and `local`, list/tuple values use comma-separated
+  elements, a JSON array or a parenthesized tuple; both pass the decoded
+  mapping directly to `resolve_vars` (under `MODULE.WAVE` or `LOCAL_WAVE`);
+  pydantic errors are formatted without echoing input values. Fact and
+  operation list/tuple parameters accumulate repeated occurrences.
 - `-v` / `--verbose` -- increase verbosity, repeatable and cumulative like
-  pyinfra: `-v` prints loaded facts, `-vv` adds executed commands (shell
-  commands, transfers and waits) and `-vvv` adds their output; trace lines go
-  to stderr and a failed command is always shown (accepted by every action,
-  including `fact`).
+  pyinfra: `-v` prints loaded facts and, for `wave`/`local`, also
+  shows resolved barrier outcomes in the wave tree; `-vv` adds executed
+  commands (shell commands, transfers and waits) and `-vvv` adds their output;
+  trace lines go to stderr and a failed command is always shown (accepted by
+  every action, including `fact`).
 
 Display the help and the program version with:
 
@@ -61,20 +63,20 @@ pyinfra CLI offers are deliberately not implemented.
 
 ### ACTION (required)
 
-The action keyword, given as the first positional argument: `deploy`
-(two-phase `reemote.run`), `waves` (barrier-aware `reemote.run_waves`), `wave`
+The action keyword, given as the first positional argument: `wave`
 (one named reusable wave from the `reemote.waves` package, or
-`reemote.roles` for the `roles` namespace, through `reemote.run_waves`),
-`fact` (gather one
-reemote fact on every inventory host), or `operation` (run one reemote
-operation on every inventory host through the two-phase `run` driver). Any
-other value is a usage error with exit status 2.
+`reemote.roles` for the `roles` namespace, through the barrier-aware
+`reemote.run_waves` driver), `local` (one wave from a local Python file
+through `reemote.run_waves`), `fact` (gather one reemote fact on every
+inventory host), or `operation` (run one reemote operation on every
+inventory host through the two-phase `run` driver). Any other value is a
+usage error with exit status 2.
 
 ```
-reemote deploy inventory.json deploy_web.py deploy
-reemote waves inventory.json deploy_apache.py deploy
 reemote wave inventory.json cargo.provision -D present=True
 reemote wave inventory.json roles.apache -D listen_port=8080 --dry
+reemote local inventory.json develop/hello.py hello -D present=True
+reemote local inventory.json develop/hello1.py hello
 reemote fact inventory.json cargo.CargoPackages
 reemote operation inventory.json cargo.Packages -D packages=ripgrep -D present=true
 ```
@@ -84,7 +86,7 @@ reemote operation inventory.json cargo.Packages -D packages=ripgrep -D present=t
 The inventory file path, given as the second positional argument:
 
 ```
-reemote deploy inventory.json deploy_web.py deploy
+reemote wave inventory.json cargo.provision -D present=True
 ```
 
 The value must be the path of an **existent JSON file** in the reemote
@@ -112,80 +114,78 @@ supported. A missing, unreadable, non-UTF-8, invalid-JSON or schema-invalid
 inventory is reported as `ERROR: ...` on stderr and the CLI exits with
 status 1 before any host is contacted.
 
-### DEPLOY_FILE (required for `deploy` and `waves`)
+### LOCAL_FILE (required for `local`)
 
-The path of a Python file containing the deploy. The file must be valid
-Python: it is loaded as a module (so `__file__` resolves and the file's own
-`sys.path` setup runs), and a `SyntaxError` or an error raised by its
-module-level code is reported as `ERROR: ...` with exit status 1. Not used by
-the `fact`, `operation` or `wave` actions, where the third positional
-is `MODULE.FACT`, `MODULE.OPERATION` or `MODULE.WAVE`.
+For the `local` action the third positional is a path to a Python file that
+defines a wave and, when the wave declares variables, its pydantic variables
+class. The file is read as bytes and
+parsed with `ast` before it is imported, so Python's own source decoding
+applies (a UTF-8 BOM and PEP 263 coding cookies are accepted; invalid source or
+a file that raises at module level is a one-line `ERROR: ...`, exit status 1,
+from `DeployLoadError`). The wave itself goes through the same checks as a
+`wave` action's reusable module; only the source of the wave differs.
 
-### DEPLOY_FUNCTION (required for `deploy` and `waves`)
+The AST check requires:
 
-The name of the deploy callable within `DEPLOY_FILE`. The named object must
-be a **callable with the correct parameters** -- the deploy signature:
+- an optional module `__all__`: a file without `__all__` is accepted; when
+  `__all__` is present it must be a list or tuple of strings containing the
+  wave -- and its variables class when the wave declares `VarsSet` (a
+  literal list/tuple, `+` concatenation or `+=` is checked statically;
+  dynamic or conditional `__all__` values are validated after import, where
+  `__all__` must be a list or tuple of strings containing the required
+  names);
+- a top-level wave function named `LOCAL_WAVE` with either no parameters
+  (`def hello() -> Deploy:`) or exactly one positional parameter annotated
+  `VarsSet[VarsClass]` (`def hello(v: VarsSet[HelloVars]) -> Deploy:`); a
+  return annotation, when present, must be `Deploy` (it may be omitted).
+  Declaring `VarsSet` is optional: omitting the parameter declares a wave
+  with no variables, while a wave that takes a parameter must annotate it
+  `VarsSet[VarsClass]`;
+- when the wave declares `VarsSet`, the named variables class defined or
+  imported at module level;
+- when the wave defines a nested `deploy` function, it must be synchronous;
+  its parameter and return annotations are optional, but when present they
+  must be `Host` and `Generator[StageItem, Any]` (a third generator output
+  type, such as `None`, is also accepted).
 
-```python
-def deploy(host: Host) -> Generator[OperationRequest]:
-    yield op(...)
-```
+After the module is imported and the wave is called (awaiting an `async` wave
+factory), the callable it actually returns is validated: one positional
+parameter and a synchronous generator function (an `async` deploy, async
+generator or plain function returning a non-generator value is rejected);
+when the callable annotates its parameter or return, those annotations must
+be `Host` and `Generator[StageItem, Any]` (again a third generator output type
+is accepted). A deploy built by
+a helper is therefore accepted, and an unused valid `deploy` cannot mask an
+invalid return value.
 
-A barrier-aware role (run with the `waves` action) has the same shape with a
-`Generator[StageItem]` return annotation, since its body yields requests and
-barriers:
+### LOCAL_WAVE (required for `local`)
 
-```python
-def deploy(host: Host) -> Generator[StageItem]:
-    ...
-```
+For the `local` action the fourth positional is the name of the top-level wave
+function in `LOCAL_FILE`, for example `hello`. The checks described here are
+shared with the `wave` action; only the source of the wave and the bare
+`LOCAL_WAVE` role key differ. When the wave takes a
+`VarsSet[Model]` parameter, the CLI reads the variables class from it, resolves
+the variables per host with `resolve_vars(model, "LOCAL_WAVE", inventory,
+overrides=...)` -- model defaults, then the host's `roles[LOCAL_WAVE]` mapping,
+then the `-D`/`--define` overrides -- and calls the wave with the resolved
+`VarsSet`. The inventory role key is the bare `LOCAL_WAVE` name (for
+`roles[LOCAL_WAVE]`), not the file path or a dotted name. A wave declared with
+no parameters (`def hello() -> Deploy`) has no variables model: the CLI calls
+it without arguments, ignores inventory `roles` for it, and rejects any `-D`
+override with `WaveValidationError`.
 
-The check uses the `collections.abc` ABCs: the object must be an instance of
-`collections.abc.Callable`, its signature must bind exactly one positional
-parameter (the host), and a return annotation, when present, must resolve to
-`collections.abc.Generator`. Anything else -- a missing attribute, a
-non-callable, a wrong parameter list, a non-generator annotation -- is
-reported as `ERROR: ...` with exit status 1.
-
-The module may also define a module-level synchronous `configure(inventory)`
-or `configure(inventory, overrides)` callable. The name `configure` is
-reserved in deploy modules: omitting it or setting `configure = None` means
-no hook. When present it is called once with the loaded inventory before the
-named deploy callable is looked up and validated, so a module wrapping a role
-can resolve its variables with `resolve_vars` from the exact inventory the
-CLI loaded (and the `-D`/`--define` overrides) and may define or rebind the
-named deploy callable:
-
-```python
-def configure(inventory, overrides):
-    global VARS
-    VARS = resolve_vars(ApacheVars, "apache", inventory, overrides=overrides)
-```
-
-The hook takes one or two positional parameters: `inventory` (the live list
-of entry dictionaries; treat it as read-only unless deliberately adjusting
-the inventory before execution) and, optionally, `overrides` (a fresh
-`dict[str, str]` of the parsed `-D`/`--define` overrides). A one-parameter
-`configure(inventory)` hook remains valid only when no `-D` overrides are
-given; supplying `-D` to a module with no hook or a one-parameter hook is a
-`DeployValidationError` rather than silently dropping the overrides. A
-two-parameter hook receives `{}` when no `-D` was given. The hook must be
-synchronous: async or generator functions are refused, as are callable
-objects, `functools.partial` wrappers, `functools.wraps` wrappers whose
-`__wrapped__` chain leads to one, or `staticmethod` descriptors whose
-effective call is async or a generator. A literal `classmethod(...)`
-descriptor is not callable and is rejected as such, while a bound classmethod
-such as `Class.configure` is inspected as a bound method. A class hook is
-invoked through its constructor rather than an instance `__call__`. The hook
-requires the inventory to be passed and its return value is ignored. Because
-`configure` is reserved, validation errors about an existing `configure`
-attribute explain the reservation and point at the `configure = None` opt-out
-(or renaming an unrelated `configure`); an error about a missing hook when
-`-D` was supplied tells you to define `def configure(inventory, overrides):`.
-A malformed hook is reported as a `DeployValidationError` with exit status 1;
-an exception raised by the hook is reported as a `DeployLoadError` naming the
-file and the hook with its message flattened to one line (falling back to the
-exception type when the message is empty).
+For a wave with `VarsSet`, `-D` keys must be input keys pydantic actually
+accepts for the model: field names when pydantic validates by name (or the
+field has no alias), and string `alias`, `validation_alias` or
+`AliasChoices` keys when it validates by alias, with `validation_alias`
+taking precedence over `alias`; unknown keys, missing required fields and
+invalid values raise `WaveValidationError` (one-line `ERROR: ...`, exit status
+1) before any host is contacted. An empty inventory still validates the model
+against the overrides. Pydantic validation errors are formatted with only the
+field location and message, omitting the offending input value (which may be a
+secret) and the documentation URL. The returned deploy is then run through
+`reemote.run_waves` with the same `--dry`, `--yes` and confirmation flow as
+`wave`.
 
 ### FACT_NAME (`fact` action)
 
@@ -240,27 +240,44 @@ is resolved directly against `reemote.roles` instead, so `roles.apache`
 resolves the `apache` factory from `reemote/roles/apache.py` with no
 intermediate re-export.
 
-A wave factory takes exactly one positional parameter annotated
-`VarsSet[RoleVarsModel]` and returns a per-host deploy:
+A wave module receives the same validation as a `local` file -- only the
+source of the wave differs: an optional module `__all__` must export the wave
+(and its variables class when the wave declares `VarsSet`), the wave is a
+top-level function with signature `def wave() -> Deploy` or
+`def wave(v: VarsSet[RoleVarsModel]) -> Deploy` (annotations are optional
+except the `VarsSet` parameter annotation when a parameter is present), a
+declared variables class must be defined or imported at module level, a
+nested `deploy` must be synchronous with optional `Host` and
+`Generator[StageItem, Any]` annotations (a third generator output type is
+accepted), and the returned callable must be a
+synchronous one-parameter generator (annotations, when present, must be `Host`
+and `Generator[StageItem, Any]`, again allowing a third output type;
+helper-built deploys are accepted). Declaring
+`VarsSet` is optional: a wave declared as `def wave()` takes no variables and
+rejects `-D` overrides. For example:
 
 ```python
 def provision(v: VarsSet[CargoProvisionVars]) -> Deploy:
-    def deploy(host: Host) -> Generator[StageItem]:
+    def deploy(host: Host) -> Generator[StageItem, Any]:
         ...
     return deploy
 ```
 
 A factory may also be `async` (for example `roles.datadog`); the CLI awaits
-it before validating the returned deploy.
+it before validating the returned deploy. As for `local`, a factory that
+raises while building its deploy, an invalid or unknown role variable, an
+unknown `-D` key or a non-deploy return value raises `WaveValidationError`.
 
-The CLI reads the role-variable model from that annotation, resolves it for
-every inventory host with `resolve_vars(model, "MODULE.WAVE", inventory,
-overrides=...)` -- model defaults, then the host's `roles["MODULE.WAVE"]`
-mapping, then the `-D`/`--define` overrides -- and calls the factory with the
-resolved `VarsSet`. The returned deploy callable is validated against the same
-one-host generator signature a deploy file's deploy must satisfy, and is then
+When the factory declares a `VarsSet[Model]` parameter, the CLI reads the
+role-variable model from that annotation, resolves it for every inventory host
+with `resolve_vars(model, "MODULE.WAVE", inventory, overrides=...)` -- model
+defaults, then the host's `roles["MODULE.WAVE"]` mapping, then the
+`-D`/`--define` overrides -- and calls the factory with the resolved `VarsSet`.
+A factory declared with no parameters is called without arguments and rejects
+`-D` overrides. The returned deploy callable is validated against the same
+one-host generator signature a `local` wave's deploy must satisfy, and is then
 run through `reemote.run_waves` with the same `--dry`, `--yes` and confirmation
-flow as the `waves` action. For `cargo.provision`, `present` defaults to `True`
+flow as the `local` action. For `cargo.provision`, `present` defaults to `True`
 and an inventory entry may set per-host values under `roles`:
 
 ```json
@@ -283,29 +300,31 @@ reemote wave inventory.json cargo.provision -D present=False --yes
 reemote wave inventory.json cargo.provision --dry
 ```
 
-Resolution, role-variable validation, the factory call (including awaiting an
-async factory) and deploy validation all happen before any host is contacted.
-A malformed name, an unknown wave namespace, module or wave, a non-callable
-attribute, a factory whose parameter is not annotated `VarsSet[Model]`, an
-invalid or unknown role variable (from the inventory or `-D`), a factory that
-raises while building its deploy, or a factory result that is not a valid
-one-host deploy is reported as a `WaveValidationError` (one-line `ERROR: ...`,
-exit status 1). Unlike `deploy`/`waves`, the `wave` action needs no
-`configure` hook: the CLI resolves the role variables directly.
+Resolution, `__all__`/signature checks, role-variable validation, the factory
+call (including awaiting an async factory) and strict deploy validation all
+happen before any host is contacted. A malformed name, an unknown wave
+namespace, module or wave, a non-callable attribute, a module whose `__all__`
+does not export the wave (and its variables class when the wave declares
+`VarsSet`), a wave with an invalid signature (including a parameter, when
+present, not annotated `VarsSet[Model]`), an invalid or unknown role variable
+(from the inventory or `-D`), a factory that raises while building its deploy,
+or a factory result that is not a valid one-host deploy is reported as a
+`WaveValidationError` (one-line `ERROR: ...`, exit status 1). Pydantic
+role-variable errors are formatted with field location and message only,
+omitting the offending input value (which may be a secret) and its
+documentation URL. The CLI resolves the role variables directly.
 
 ### `-D KEY=VALUE` / `--define KEY=VALUE` (repeatable)
 
-Set call-site role variable overrides for `deploy`/`waves` (passed to
-`resolve_vars(...)` through the deploy module's `configure(inventory,
-overrides)` hook) or `wave` (passed directly to `resolve_vars(...)` under
-`MODULE.WAVE`), or keyword parameters for
+Set call-site role variable overrides for `wave` (passed directly to
+`resolve_vars(...)` under `MODULE.WAVE`) or `local` (passed directly to
+`resolve_vars(...)` under `LOCAL_WAVE`), or keyword parameters for
 a `fact`'s `process(host, ...)` or an `operation`'s async generator function:
 
 ```
-reemote waves inventory.json deploy_apache.py deploy -D listen_port=8080
-reemote waves inventory.json deploy_datadog.py deploy -D api_key=secretkey
 reemote wave inventory.json cargo.provision -D present=True
 reemote wave inventory.json roles.apache -D listen_port=8080 --dry
+reemote local inventory.json develop/hello.py hello -D present=True
 reemote fact inventory.json cargo.CargoAvailableVersion -D package=ripgrep
 reemote operation inventory.json cargo.Packages -D packages=ripgrep -D present=true
 ```
@@ -314,31 +333,30 @@ Parsing rules:
 
 - **Repeatable:** `-D listen_port=8080 -D listen_port=9090` sets
   `listen_port` to `"9090"`; passing several keys sets all of them. Repeated
-  keys are last-wins for `deploy`/`waves`/`wave` and scalar
+  keys are last-wins for `wave`/`local` and scalar
   `fact`/`operation` parameters, while list/tuple `fact`/`operation`
   parameters accumulate every occurrence in CLI order (see `Fact and
-  operation list and tuple parameters` below). For `deploy`/`waves`/`wave`
-  write a list/tuple value in a single `-D` value using the sequence
-  syntax below.
+  operation list and tuple parameters` below). For
+  `wave`/`local` write a list/tuple value in a single `-D`
+  value using the sequence syntax below.
 - **Split on the first `=` only:** `-D url=https://host/?a=b=c` sets `url`
   to `https://host/?a=b=c`.
 - **Empty value:** `-D api_key=` sets `api_key` to the empty string `""`
   (or `[]`/`()` for a pure list/tuple fact parameter, or `()` for an operation
-  sequence parameter). For `deploy`/`waves`/`wave` write `-D key=[]` or
-  `-D key=()` for an empty sequence.
+  sequence parameter). For `wave`/`local` write `-D key=[]`
+  or `-D key=()` for an empty sequence.
 - **Missing `=` or empty key:** `-D listen_port` and `-D =value` are usage
   errors with exit status 2. The error message does not echo the raw
   definition, which may be a secret.
-- **Scalar values for `deploy`/`waves`/`wave`:** shell quoting is
+- **Scalar values for `wave`/`local`:** shell quoting is
   stripped before the CLI sees the value, so `-D listen_port="8080"` arrives
   as `8080` without the quote characters. A value with no sequence syntax
   stays a raw string; `resolve_vars` validates it through the role's pydantic
   model, which coerces scalar fields (`"8080"` to an `int`, `"false"` to a
   `bool`) and keeps `str` fields as strings.
-- **List and tuple values for `deploy`/`waves`/`wave`:** there is no
+- **List and tuple values for `wave`/`local`:** there is no
   Python signature to inspect at parse time, so sequence values are decoded by
-  explicit syntax before the `configure(inventory, overrides)` hook (for
-  `deploy`/`waves`) or `resolve_vars` (for `wave`) receives them:
+  explicit syntax before they are passed to `resolve_vars`:
 
   - **Comma-separated:** `-D mods_enabled=rewrite,ssl` becomes the list
     `["rewrite", "ssl"]` (pydantic validates it into a list or tuple role
@@ -357,10 +375,9 @@ Parsing rules:
   literal (for example `(unchanged)` or `("a,b")`) is not split on commas and
   stays raw. Other values with no unescaped comma, JSON array or parenthesized
   tuple syntax remain raw strings, so a scalar string containing a comma must
-  be passed as a JSON string array item or parsed in the hook.
-  Top-level mapping/`dict` values are still not decoded; set those in the
-  inventory's `roles` mapping or (for `deploy`/`waves`) parse them in the hook
-  before calling `resolve_vars`.
+  be passed as a JSON string array item or decoded in the inventory's `roles`
+  mapping. Top-level mapping/`dict` values are still not decoded; set those
+  in the inventory's `roles` mapping.
 - **Fact and operation parameters for `fact`/`operation`:** each
   `-D KEY=VALUE` becomes a keyword argument to the fact's `process(host, ...)`
   or to the operation (after reemote's driver-supplied `ctx` parameter). The
@@ -410,23 +427,24 @@ Parsing rules:
   parameter becomes `[]` (or `()` for an operation) and a tuple parameter
   `()`. A repeated scalar key is still last-wins. Mapping annotations (such as
   `Mapping[str, str]`) are not parsed as lists and receive the raw string.
-- **Delivery:** for `deploy`/`waves` the hook receives a fresh mapping in CLI
-  order whose values are scalar strings or decoded lists/tuples (a repeated
-  key keeps its original position and takes the last value); it may mutate
-  that copy. Without a
-  `configure(inventory, overrides)` hook, `-D` is refused with exit status 1.
-  For `wave`, the same deduplicated mapping goes directly to `resolve_vars`
-  under the dotted wave name (`MODULE.WAVE`), with no hook involved: model
-  defaults, then the host's inventory `roles["MODULE.WAVE"]` mapping, then the
-  `-D` overrides (last-wins). For `fact`, all occurrences (including repeated
+- **Delivery:** for `wave`, the deduplicated mapping goes directly to
+  `resolve_vars` under the dotted wave name (`MODULE.WAVE`): model defaults,
+  then the host's inventory `roles["MODULE.WAVE"]` mapping, then the `-D`
+  overrides (last-wins). For `local`, the same deduplicated mapping goes
+  to `resolve_vars` under the bare fourth positional `LOCAL_WAVE` (for
+  example `hello`), so precedence is model defaults < inventory
+  `roles[LOCAL_WAVE]` < `-D` overrides; accepted keys include field names and
+  pydantic aliases/validation aliases. `VarsSet` is optional for both `wave`
+  and `local`: a wave declared with no parameters (annotations such as
+  `-> Deploy` are optional) takes no variables, so any `-D` override is
+  rejected with `WaveValidationError`. For `fact`, all occurrences (including repeated
   keys) are validated and converted to the fact's keyword arguments before
   execution: scalar keys are last-wins and list/tuple keys accumulate. For
   `operation`, all occurrences are validated and converted to the operation's
   keyword arguments before execution; the CLI wraps the operation in a
-  one-request deploy generator and runs it through the same two-phase `run`
-  driver as `deploy` (`--dry`, `--yes` and the confirmation prompt behave the
-  same).
-- **Secrets:** for `deploy`/`waves`/`wave`, the CLI's own messages never
+  one-request deploy generator and runs it through the two-phase `run`
+  driver (`--dry`, `--yes` and the confirmation prompt behave the same).
+- **Secrets:** for `wave`/`local`, the CLI's own messages never
   print parsed override values: its output, prompts and malformed `-D` errors
   exclude them, and override definitions are never displayed. For `fact`, the
   validated parameter values are shown in the single result heading (for
@@ -445,14 +463,12 @@ Parsing rules:
   `ignored explicit argument `; in `ignored explicit argument` errors (for
   example `--dry=api_key=secret` or `--dry=mysecret`) the payload is shown as
   `'<redacted>'`. Other unrecognized tokens may still be echoed verbatim.
-  Validation errors raised by
-  `resolve_vars`/pydantic inside the hook (or during direct resolution for
-  `wave`), or custom hook errors, may still quote the offending value
-  (the message is flattened to one line), and shell
-  command lines are visible in shell history and the process list. For
-  secrets that must not be exposed there, read them in the hook (or for
-  `wave`, from the inventory or environment) instead of passing them
-  with `-D`.
+  For `wave` and `local`, pydantic validation errors are formatted with
+  only field location and message (no input value or documentation URL),
+  and unknown keys name only the key. Shell command lines are visible in
+  shell history and the process list. For secrets that must not be exposed
+  there, read them for `wave`/`local` from the inventory or environment
+  instead of passing them with `-D`.
 - **Option parsing:** the long spelling is `--define`; argparse also accepts
   the attached short form `-Dlisten_port=8080`. Options stop at `--`
   (everything after it is positional). A value may start with `-` as long
@@ -461,11 +477,11 @@ Parsing rules:
 ### `-y` / `--yes`
 
 Execute operations immediately, without prompt or checking for changes --
-the pyinfra behaviour (the `deploy`, `waves`, `wave` and `operation`
-actions; rejected as a usage error for `fact`):
+the pyinfra behaviour (the `wave`, `local` and
+`operation` actions; rejected as a usage error for `fact`):
 
 ```
-reemote deploy inventory.json deploy_web.py deploy --yes
+reemote wave inventory.json cargo.provision --yes
 ```
 
 The change-detection (dry) phase is skipped entirely; the deploy runs against
@@ -474,26 +490,25 @@ the hosts straight away and the apply-phase run log is printed.
 ### `--dry`
 
 Don't execute operations on the target hosts -- the pyinfra behaviour (the
-`deploy`, `waves`, `wave` and `operation` actions; rejected as a usage
-error for `fact`):
+`wave`, `local` and `operation` actions; rejected as a
+usage error for `fact`):
 
 ```
-reemote deploy inventory.json deploy_web.py deploy --dry
+reemote operation inventory.json cargo.Packages -D packages=ripgrep --dry
 ```
 
-The CLI runs only the prepare phase (`run(inventory, deploy, dry=True)`),
-prints the resulting plan and exits with status 0. No command that mutates a
-host is sent; note that planning may still gather facts over SSH when an
-operation's input reads one.
+With the `operation` action the CLI runs only the prepare phase
+(`run(inventory, deploy, dry=True)`), prints the resulting plan and exits
+with status 0. No command that mutates a host is sent; note that planning may
+still gather facts over SSH when an operation's input reads one.
 
-With the `waves` action this is a partial preview
+With the `wave` and `local` actions this is a partial preview
 (`run_waves(inventory, deploy, dry=True, preview_fact_barriers=True)`):
 read-only fact barriers are resolved over SSH so planning continues with the
 values they return, and each host stops at the first barrier it cannot
 resolve without applying (an action, checkpoint or control barrier), which is
 recorded as `unknown until run`. No command that mutates a host is sent.
-With the `wave` action this is the same partial preview, run on the deploy
-built from the named reusable wave.
+The preview runs on the deploy built from the named reusable or local wave.
 
 ### `-v` / `--verbose` (repeatable)
 
@@ -528,37 +543,27 @@ and fact lines appear only when a fact finishes loading successfully. With no
 verbosity flag a silent `TracePrinter(0)` is still installed, so failed
 commands are reported in the trace; it prints nothing else.
 
+For `wave` and `local`, `-v` also shows each resolved barrier outcome (fact value, action result, checkpoint count) in the wave tree; below `-v` a resolved barrier shows just `    barrier: label`, while an unresolvable preview barrier still shows `unknown until run`.
+
+The apply log and wave tree omit generated `$ command` lines; raw commands appear only in the `-vv` trace (with failed commands always shown at any verbosity).
+
 ```
-reemote deploy inventory.json deploy_web.py deploy -v
-reemote deploy inventory.json deploy_web.py deploy -vv
+reemote operation inventory.json cargo.Packages -v
+reemote operation inventory.json cargo.Packages -vv
 reemote fact inventory.json cargo.CargoPackages -vvv
 ```
-
-### The `waves` action
-
-Run a barrier-aware role (one whose generator yields barriers -- fact probes,
-actions, checkpoints or control calls -- and resumes on their results) through
-`reemote.run_waves` instead of the default two-phase `reemote.run` driver:
-
-```
-reemote waves inventory.json deploy_apache.py deploy
-```
-
-The wave driver has no separate plan and apply phases: each request is planned
-and applied in the same step and barrier results are delivered back to each
-host's generator. Consequently its `--dry` run is a partial preview that
-resolves read-only fact barriers and stops at the first barrier it cannot
-resolve without applying, not a complete plan, and the default flow labels the
-preview as partial before the confirmation prompt. A plain barrier-free deploy
-handed to the default `run` driver still works as before; a barrier-yielding
-role run with the `deploy` action fails with `DeployRequestError` telling you
-to use `run_waves`.
 
 ### The `wave` action
 
 Run one named reusable wave from reemote's `reemote.waves` package (or
 directly from `reemote.roles` for the `roles` namespace, e.g. `roles.apache`)
-through the same barrier-aware `reemote.run_waves` driver as `waves`:
+through reemote's barrier-aware `reemote.run_waves` driver. The wave driver
+has no separate plan and apply phases -- each request is planned and applied
+in the same step and barrier results are delivered back to each host's
+generator -- so its `--dry` run is a partial preview that resolves read-only
+fact barriers and stops at the first barrier it cannot resolve without
+applying, not a complete plan. A barrier-yielding role handed to the default
+`run` driver fails with `DeployRequestError` telling you to use `run_waves`.
 
 ```
 reemote wave inventory.json cargo.provision -D present=True
@@ -568,19 +573,62 @@ reemote wave inventory.json roles.apache -D listen_port=8080 --dry
 ```
 
 The wave name (`MODULE.WAVE`, e.g. `cargo.provision` or `roles.apache`) is
-resolved to its wave factory, the factory's `VarsSet[RoleVarsModel]` parameter gives the
-role-variable model, and `resolve_vars` resolves the variables per inventory
-host from model defaults, the host's `roles["MODULE.WAVE"]` mapping and the
-`-D`/`--define` overrides before the factory builds the per-host deploy (an
-`async` factory such as `roles.datadog` is awaited). The returned deploy is
-validated and run exactly like a `waves` role: `--dry` is a
-partial preview that resolves fact barriers and stops at the first barrier it
-cannot resolve without applying, `--yes` applies without prompting, and the
-default flow previews, prompts and applies on confirmation. Resolution,
-role-variable validation, the factory call and deploy validation failures
-raise `WaveValidationError` and are printed as
-one-line `ERROR: ...` messages with exit status 1 before any host is
-contacted.
+resolved to its wave module and factory, which receive the same validation as
+a `local` file (optional `__all__` exports, the wave signature, `VarsSet`
+checking and the strict deploy requirement); only the source of the wave
+differs. When the factory declares a `VarsSet[RoleVarsModel]` parameter, that
+parameter gives the role-variable model, and `resolve_vars` resolves the
+variables per inventory host from model defaults, the host's
+`roles["MODULE.WAVE"]` mapping and the `-D`/`--define` overrides before the
+factory builds the per-host deploy (an `async` factory such as
+`roles.datadog` is awaited); a factory declared with no parameters takes no
+variables and rejects `-D` overrides. The returned deploy is validated and run
+through `run_waves`: `--dry` is a partial preview that resolves fact barriers
+and stops at the first barrier it cannot resolve without applying, `--yes`
+applies without prompting, and the default flow previews, prompts and applies
+on confirmation. Resolution, `__all__`/signature checks, role-variable
+validation, the factory call and deploy validation failures raise
+`WaveValidationError` and are printed as one-line `ERROR: ...` messages with
+exit status 1 before any host is contacted.
+
+### The `local` action
+
+Run one wave defined in a local Python file through the barrier-aware
+`reemote.run_waves` driver:
+
+```
+reemote local inventory.json develop/hello.py hello -D present=True
+reemote local inventory.json develop/hello.py hello --dry
+```
+
+The third positional (`LOCAL_FILE`) is a Python file containing a top-level
+wave factory and, when the wave declares variables, its pydantic variables
+class; the fourth (`LOCAL_WAVE`) names the wave in that file. Apart from the
+source of the wave, it goes through the same shared checks as the `wave`
+action. Before the file is imported it is read as bytes and
+parsed with `ast` (so UTF-8 BOM and PEP 263 coding cookies work and invalid
+source is a single `ERROR:` with exit status 1): it may declare `__all__`,
+which when present must list the wave -- and its variables class when it
+declares `VarsSet` -- the wave must be declared as `def hello()` or
+`def hello(v: VarsSet[HelloVars])`, and a nested `deploy` method, when
+present, must be synchronous; their annotations are optional but, when
+present, the wave must return `Deploy` and `deploy` must be `def deploy(host:
+Host) -> Generator[StageItem, Any]` (a third generator output type is allowed).
+After the factory runs, the callable it
+returns is validated (one positional parameter and synchronous generator; when
+annotated, its parameter must be `Host` and its return
+`Generator[StageItem, Any]`), so helper-built deploys are accepted and a
+wrong return value is rejected even if a valid `deploy` also exists in the
+file. When the wave declares `VarsSet`, role variables are resolved with
+`resolve_vars(model, LOCAL_WAVE, inventory, overrides=...)`: model defaults <
+host `roles[LOCAL_WAVE]` < `-D` overrides. `-D` keys must be field names or
+pydantic aliases/validation aliases; unknown keys and invalid or missing
+fields raise `WaveValidationError` (pydantic error inputs are redacted) before
+any host is contacted; an empty inventory still validates the model. A wave
+declared without `VarsSet` is called with no arguments and rejects `-D`
+overrides. The resolved deploy
+runs through `run_waves` with the same `--dry`, `--yes` and confirmation flow
+as `wave`.
 
 ### The `fact` action
 
@@ -620,9 +668,8 @@ reemote operation inventory.json cargo.Packages -D packages=ripgrep,fd-find --dr
 The operation is resolved and its `-D` parameters are validated and coerced
 before any host is contacted. The CLI wraps the operation in a one-request
 deploy generator that yields `OperationRequest(func=operation, kwargs=...,
-name=...)` for each host, then runs it through the same two-phase
-`reemote.run` driver as
-`deploy`: `--dry` prints the plan only, `--yes` applies without prompting, and
+name=...)` for each host, then runs it through the two-phase `reemote.run`
+driver: `--dry` prints the plan only, `--yes` applies without prompting, and
 the default flow shows the detected changes, prompts, and applies on
 confirmation. Operation parameters are forwarded verbatim as keyword arguments
 after reemote's `ctx` parameter; sequence values are built as tuples so the
@@ -636,38 +683,30 @@ without a traceback.
 ## Calls
 
 ```
-# Run one deploy against the inventory (plan first, then a confirmation prompt)
-reemote deploy inventory.json deploy_web.py deploy
-
-# Print the plan without sending any mutating command
-reemote deploy inventory.json deploy_web.py deploy --dry
-
-# Execute immediately, without the change prompt
-reemote deploy inventory.json deploy_web.py deploy --yes
-
-# Run a barrier-aware role through the wave driver
-reemote waves inventory.json deploy_apache.py deploy
-
 # Run a named reusable wave from the reemote waves package
 reemote wave inventory.json cargo.provision -D present=True
 reemote wave inventory.json cargo.provision -D present=False --yes
+
+# Run a wave defined in a local Python file
+reemote local inventory.json develop/hello.py hello -D present=True
+reemote local inventory.json develop/hello.py hello --dry
+reemote local inventory.json develop/hello1.py hello
 
 # Run a named role wave through the roles namespace
 reemote wave inventory.json roles.apache -D listen_port=8080
 reemote wave inventory.json roles.apache -D listen_port=8080 --dry
 
-# Partial preview (resolves fact barriers) of a barrier-aware role or reusable wave
-reemote waves inventory.json deploy_apache.py deploy --dry
+# Partial preview (resolves fact barriers) of a reusable wave
 reemote wave inventory.json cargo.provision --dry
 
 # Pass call-site role variable overrides (repeatable; last-wins)
-reemote waves inventory.json deploy_apache.py deploy -D listen_port=8080
-reemote waves inventory.json deploy_datadog.py deploy -D api_key=secretkey -D site=datadoghq.eu
+reemote wave inventory.json roles.apache -D listen_port=8080
+reemote wave inventory.json roles.apache -D listen_port=8080 -D listen_port=9090
 
 # List/tuple role variable overrides: comma-separated, JSON array or tuple syntax
-reemote waves inventory.json deploy_apache.py deploy -D mods_enabled=rewrite,ssl
-reemote waves inventory.json deploy_apache.py deploy -D 'mods_disabled=["autoindex", "status"]'
-reemote waves inventory.json deploy_apache.py deploy -D 'ignoreip=("127.0.0.1/8", "::1")'
+reemote wave inventory.json roles.apache -D mods_enabled=rewrite,ssl
+reemote wave inventory.json roles.apache -D 'mods_disabled=["autoindex", "status"]'
+reemote wave inventory.json roles.apache -D 'mods_disabled=(autoindex,status)'
 
 # Gather a reemote fact on every host
 reemote fact inventory.json cargo.CargoPackages
@@ -689,17 +728,18 @@ reemote operation inventory.json cargo.Packages -D packages=ripgrep -D packages=
 reemote operation inventory.json cargo.Packages -D 'features=["foo", "bar"]' --dry
 
 # Increase verbosity: -v facts, -vv commands, -vvv command output (cumulative)
-reemote deploy inventory.json deploy_web.py deploy -v
-reemote deploy inventory.json deploy_web.py deploy -vv
+reemote operation inventory.json cargo.Packages -v
+reemote operation inventory.json cargo.Packages -vv
 reemote fact inventory.json cargo.CargoPackages -vvv
 ```
 
-Running a deploy or reusable wave with the repository's example inventory:
+Running a reusable wave with the repository's example inventory:
 
 ```
-uv run reemote deploy inventory.json /home/kim/reemote/examples/modules/apt/apt_update.py deploy --dry
 uv run reemote wave inventory.json cargo.provision -D present=True --dry
 uv run reemote wave inventory.json roles.apache -D listen_port=8080 --dry
+uv run reemote local inventory.json /home/kim/reemote-examples/develop/hello.py hello -D present=True --dry
+uv run reemote local inventory.json /home/kim/reemote-examples/develop/hello1.py hello --dry
 ```
 
 ## Output
@@ -712,22 +752,25 @@ silently.
 | ---- | ------ |
 | `fact` | `--> Fact data for: MODULE.FACT(...)` and one JSON object mapping each host in inventory order to its result |
 | `--dry` (including `operation`) | `--> Detected changes:` followed by a plain-text table with columns `Operation`, `Change`, `No Change` and `Skipped` (one row per operation, each cell `-` or `N (host1, host2, ...)`; a long host list keeps whole host names and ends in `...` so the cell fits within 48 characters), then pyinfra's explanatory note |
-| `waves --dry` / `wave --dry` | `--> Preview (wave driver, --dry: resolves fact barriers; stops at the first barrier it cannot resolve):` and the wave tree, with unresolvable barriers shown as `unknown until run` and resolved fact barriers showing their values |
+| `wave --dry` / `local --dry` | `--> Preview (wave driver, --dry: resolves fact barriers; stops at the first barrier it cannot resolve):` and the wave tree, with unresolvable barriers shown as `unknown until run` and resolved barriers showing their outcomes only with `-v` (otherwise just the label) |
 | default (no `--yes`) | the detected-changes table and note, then the message `Detected changes displayed above, skip this step with -y` and the prompt `Execute? [y/n] (n):`; the default is no, so empty input, `n`, EOF or an interrupt declines; a declined prompt prints `Aborted: no changes were executed.` and exits 0 |
-| default with `waves` / `wave` | the partial wave preview under `--> Detected changes (partial preview: resolves fact barriers; stops at the first barrier it cannot resolve):`, then the message `Partial preview displayed above (resolves fact barriers; stops at the first barrier it cannot resolve), skip this step with -y` and the prompt `Execute? [y/n] (n):` (default no) |
+| default with `wave` / `local` | the partial wave preview under `--> Detected changes (partial preview: resolves fact barriers; stops at the first barrier it cannot resolve):`, then the message `Partial preview displayed above (resolves fact barriers; stops at the first barrier it cannot resolve), skip this step with -y` and the prompt `Execute? [y/n] (n):` (default no) |
 | `--yes` | `--> Skipping change detection`, then the apply log, and `--> Results:` |
-| `--yes` or confirmed default | the apply log (`--> Starting operation: <name>` followed by aligned `[host]` lines labelled `Success`, `No changes` or `Skipped`, with the reason when known, and an indented `$ command` line for each command sent on a changed host), then `--> Results:` and the summary table |
-| `--yes` or confirmed default with `waves` / `wave` | `--> Wave tree (apply phase):` and the wave tree, then `--> Results:` and the summary table from the merged wave report |
+| `--yes` or confirmed default | the apply log (`--> Starting operation: <name>` followed by aligned `[host]` lines labelled `Success`, `No changes` or `Skipped`, with the reason when known; generated `$ command` lines are not shown), then `--> Results:` and the summary table |
+| `--yes` or confirmed default with `wave` / `local` | `--> Wave tree (apply phase):` and the wave tree, then `--> Results:` and the summary table from the merged wave report |
 | `-v` / `-vv` / `-vvv` | in addition to the output above, plain-text trace lines on stderr: `    [host] Loaded fact MODULE.FACT` (`-v`), `    [host] >>> command` (`-vv`, shell commands, transfers and waits), and the command's stdout/stderr lines (`-vvv`), cumulative; a failed command always renders its command line and output at any verbosity |
 
-The results summary table has columns `Operation`, `Hosts`, `Success`, `Error`
-and `No Change`, plus `Skipped` only when at least one entry was skipped, and a
-`Grand total` row; zero counts are shown as `-`.
+The results summary table is rendered by reemote's `format_results` (and
+`report.results()` for the wave actions) with columns `Operation`, `Hosts`,
+`Success` and `No Change`, plus `Skipped` only when at least one entry was
+skipped, and a `Grand total` row; zero counts are shown as `-`. There is no
+`Error` column because a failure aborts the run before a report is produced,
+and an empty report (no applied entries) omits the `--> Results:` heading and table.
 
 ## Exit codes
 
 | Code | Meaning |
 | ---- | ------- |
 | 0 | The run completed, or was declined at the confirmation prompt, or `--dry` finished. |
-| 1 | A reported failure: inventory or deploy loading/validation (including `configure` hook shape and hook errors, and `-D` overrides supplied without a two-parameter hook), wave resolution, role-variable validation, factory call or deploy validation (`WaveValidationError`), fact/operation resolution or parameter validation (`FactValidationError`, `OperationValidationError`), an execution error (unreachable host, failed command, privilege error, operation error, deploy contract violation, role recursion, action inside a deploy, connection timeout, bad role variable, or a failed fact command), a role body's own `ValueError`/`TypeError` or a pydantic `ValidationError` from `resolve_vars` (at the driver boundary only, so a `ValueError`/`TypeError` bug in CLI code still shows its traceback; when raised inside the `configure` hook it is wrapped as `DeployLoadError` instead, while for `wave` it is wrapped as `WaveValidationError`), or an interrupt. The reason is printed as one `ERROR: ...` line on stderr. |
-| 2 | Usage error: missing arguments, an extra positional for `fact`/`operation`/`wave`, `--yes`/`--dry` with `fact`, an unknown `ACTION`, or a malformed `-D`/`--define` value (argparse prints a usage message). |
+| 1 | A reported failure: inventory loading/validation, wave resolution and local wave file loading/validation (missing/non-UTF-8/syntax errors as `DeployLoadError`; AST/invalid `__all__`/wave/deploy signature, role-variable and strict deploy validation errors as `WaveValidationError`, shared by `wave` and `local`), role-variable validation (pydantic inputs redacted for `wave`/`local`), factory call or deploy validation (`WaveValidationError`), fact/operation resolution or parameter validation (`FactValidationError`, `OperationValidationError`), an execution error (unreachable host, failed command, privilege error, operation error, deploy contract violation, role recursion, action inside a deploy, connection timeout, bad role variable, or a failed fact command), a role body's own `ValueError`/`TypeError` or a pydantic `ValidationError` from `resolve_vars` (at the driver boundary only, so a `ValueError`/`TypeError` bug in CLI code still shows its traceback; for `wave`/`local` it is wrapped as `WaveValidationError`), or an interrupt. The reason is printed as one `ERROR: ...` line on stderr. |
+| 2 | Usage error: missing arguments, an extra positional for `fact`/`operation`/`wave`/`local`, `--yes`/`--dry` with `fact`, an unknown `ACTION`, or a malformed `-D`/`--define` value (argparse prints a usage message). |

@@ -6,9 +6,9 @@
 ``reemote_cli.runner.execute``, ``reemote_cli.runner.execute_waves`` and
 ``reemote_cli.runner.execute_fact`` -- the only seams that would touch the
 network -- are stubbed with in-memory drivers, so the ``--dry``, ``--yes``,
-``waves``, ``wave``, ``fact``, ``operation``, prompt and error paths
+``wave``, ``local``, ``fact``, ``operation``, prompt and error paths
 of the CLI run offline. Everything else (argument parsing, inventory loading,
-deploy loading, wave/fact/operation resolution and ``-D`` validation) is
+wave/fact/operation resolution and ``-D`` validation) is
 the real implementation.
 """
 
@@ -30,6 +30,7 @@ from reemote import (
     RoleRecursionError,
     RoleVarsError,
     VarsSet,
+    format_results,
 )
 
 from reemote_cli import main as main_module
@@ -106,14 +107,35 @@ WAVE_TREE = (
 )
 
 
-class StubWaveReport:
-    """Minimal WaveReport stand-in exposing ``tree()`` and ``merged()``."""
+WAVE_TREE_WITH_OUTCOMES = (
+    WAVE_TREE
+    + "\n  wave 1\n"
+    "    barrier: probe → True"
+)
 
-    def tree(self) -> str:
-        return WAVE_TREE
+
+class StubWaveReport:
+    """Minimal WaveReport stand-in exposing ``tree()``, ``results()`` and ``merged()``."""
+
+    def __init__(self):
+        self.show_outcomes_calls: list[bool] = []
+        self.show_commands_calls: list[bool] = []
+
+    def tree(
+        self, *, show_outcomes: bool = True, show_commands: bool = False
+    ) -> str:
+        self.show_outcomes_calls.append(show_outcomes)
+        self.show_commands_calls.append(show_commands)
+        tree = WAVE_TREE_WITH_OUTCOMES if show_outcomes else WAVE_TREE
+        if show_commands:
+            tree += "\n        $ sudo anything"
+        return tree
 
     def merged(self):
         return REPORT
+
+    def results(self) -> str:
+        return format_results(self.merged())
 
 
 class StubWavesDriver:
@@ -121,6 +143,7 @@ class StubWavesDriver:
 
     def __init__(self, error: Exception | None = None):
         self.calls: list[dict] = []
+        self.reports: list[StubWaveReport] = []
         self.error = error
 
     async def __call__(
@@ -136,7 +159,9 @@ class StubWavesDriver:
         )
         if self.error is not None:
             raise self.error
-        return StubWaveReport(), []
+        report = StubWaveReport()
+        self.reports.append(report)
+        return report, []
 
 
 class StubFactDriver:
@@ -189,110 +214,6 @@ def fact_driver(monkeypatch):
     return stub
 
 
-# ---------------------------------------------------------------------------
-# --dry
-# ---------------------------------------------------------------------------
-
-
-def test_dry_runs_prepare_only(valid_inventory, example_deploy_path, driver, capsys):
-    exit_code = main(
-        ["deploy", str(valid_inventory), str(example_deploy_path), "deploy", "--dry"]
-    )
-    assert exit_code == 0
-    assert [call["dry"] for call in driver.calls] == [True]
-    out = capsys.readouterr().out
-    assert "--> Detected changes:" in out
-    assert "ubuntu26" in out
-    assert "--> Starting operation:" not in out
-
-
-def test_dry_passes_the_inventory_and_deploy(
-    valid_inventory, example_deploy_path, driver
-):
-    main(["deploy", str(valid_inventory), str(example_deploy_path), "deploy", "--dry"])
-    call = driver.calls[0]
-    assert call["inventory"] == [VALID_ENTRY]
-    assert callable(call["deploy"])
-
-
-# ---------------------------------------------------------------------------
-# --yes
-# ---------------------------------------------------------------------------
-
-
-def test_yes_runs_apply_without_prompt(
-    valid_inventory, example_deploy_path, driver, capsys, monkeypatch
-):
-    def no_prompt(prompt):
-        raise AssertionError("prompted even though --yes was given")
-
-    monkeypatch.setattr("builtins.input", no_prompt)
-    exit_code = main(
-        ["deploy", str(valid_inventory), str(example_deploy_path), "deploy", "--yes"]
-    )
-    assert exit_code == 0
-    assert [call["dry"] for call in driver.calls] == [False]
-    out = capsys.readouterr().out
-    assert "--> Skipping change detection" in out
-    assert "--> Starting operation: Update apt repositories" in out
-    assert "--> Results:" in out
-    assert "Detected changes" not in out
-
-
-# ---------------------------------------------------------------------------
-# default: detected changes, prompt, then apply
-# ---------------------------------------------------------------------------
-
-
-def test_default_confirm_runs_apply(
-    valid_inventory, example_deploy_path, driver, capsys, monkeypatch
-):
-    answers = iter(["y"])
-    prompts = []
-
-    def fake_input(prompt):
-        prompts.append(prompt)
-        return next(answers)
-
-    monkeypatch.setattr("builtins.input", fake_input)
-    exit_code = main(["deploy", str(valid_inventory), str(example_deploy_path), "deploy"])
-    assert exit_code == 0
-    # Prepare first (dry), then apply.
-    assert [call["dry"] for call in driver.calls] == [True, False]
-    out = capsys.readouterr().out
-    assert "--> Detected changes:" in out
-    # pyinfra's wording is printed above the Execute? prompt.
-    assert "Detected changes displayed above, skip this step with -y" in out
-    assert any("Execute?" in prompt for prompt in prompts)
-    assert "--> Starting operation: Update apt repositories" in out
-    assert "--> Results:" in out
-
-
-def test_default_decline_executes_nothing(
-    valid_inventory, example_deploy_path, driver, capsys, monkeypatch
-):
-    monkeypatch.setattr("builtins.input", lambda prompt: "n")
-    exit_code = main(["deploy", str(valid_inventory), str(example_deploy_path), "deploy"])
-    assert exit_code == 0
-    assert [call["dry"] for call in driver.calls] == [True]
-    out = capsys.readouterr().out
-    assert "Aborted: no changes were executed." in out
-    assert "--> Starting operation:" not in out
-    assert "--> Results:" not in out
-
-
-def test_default_closed_stdin_declines(
-    valid_inventory, example_deploy_path, driver, monkeypatch
-):
-    def closed_stdin(prompt):
-        raise EOFError
-
-    monkeypatch.setattr("builtins.input", closed_stdin)
-    exit_code = main(["deploy", str(valid_inventory), str(example_deploy_path), "deploy"])
-    assert exit_code == 0
-    assert [call["dry"] for call in driver.calls] == [True]
-
-
 def test_confirm_accepts_only_yes(monkeypatch):
     answers = iter(["", "n", "no", "y", "yes"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
@@ -309,54 +230,42 @@ def test_confirm_accepts_only_yes(monkeypatch):
 
 
 def test_missing_inventory_reports_and_exits_one(
-    tmp_path, example_deploy_path, driver, capsys
+    tmp_path, waves_driver, capsys
 ):
     exit_code = main(
-        ["deploy", str(tmp_path / "missing.json"), str(example_deploy_path), "deploy", "--dry"]
+        ["wave", str(tmp_path / "missing.json"), "cargo.provision", "--dry"]
     )
     assert exit_code == 1
-    assert driver.calls == []  # never executed
+    assert waves_driver.calls == []  # never executed
     err = capsys.readouterr().err
     assert "ERROR:" in err and "does not exist" in err
 
 
-def test_bad_deploy_function_reports_and_exits_one(
-    valid_inventory, example_deploy_path, driver, capsys
-):
-    exit_code = main(
-        ["deploy", str(valid_inventory), str(example_deploy_path), "not_a_deploy", "--dry"]
-    )
-    assert exit_code == 1
-    assert driver.calls == []
-    err = capsys.readouterr().err
-    assert "ERROR:" in err and "no callable named" in err
-
-
 def test_invalid_inventory_reports_and_exits_one(
-    write_inventory, example_deploy_path, driver, capsys
+    write_inventory, waves_driver, capsys
 ):
     # Valid JSON, invalid schema: fails validation before any execution.
     path = write_inventory({"host": "ubuntu26"})
-    exit_code = main(["deploy", str(path), str(example_deploy_path), "deploy", "--dry"])
+    exit_code = main(["wave", str(path), "cargo.provision", "--dry"])
     assert exit_code == 1
-    assert driver.calls == []
+    assert waves_driver.calls == []
     assert "ERROR:" in capsys.readouterr().err
 
 
 def test_execution_error_reports_and_exits_one(
-    valid_inventory, example_deploy_path, monkeypatch, capsys
+    valid_inventory, monkeypatch, capsys
 ):
     stub = StubDriver(error=CommandError("ubuntu26", "apt-get update", 100, "E: lock"))
     monkeypatch.setattr(main_module, "execute", stub)
     exit_code = main(
-        ["deploy", str(valid_inventory), str(example_deploy_path), "deploy", "--yes"]
+        ["operation", str(valid_inventory), "cargo.Packages", "--yes"]
     )
     assert exit_code == 1
     err = capsys.readouterr().err
     assert "ERROR:" in err and "command failed on ubuntu26" in err
 
 
-@pytest.mark.parametrize("mode", ["run", "waves"])
+@pytest.mark.parametrize("mode", ["run", "wave"])
 @pytest.mark.parametrize(
     "error",
     [
@@ -369,47 +278,32 @@ def test_execution_error_reports_and_exits_one(
     ],
 )
 def test_driver_errors_report_and_exit_one(
-    valid_inventory, example_deploy_path, monkeypatch, capsys, error, mode
+    valid_inventory, monkeypatch, capsys, error, mode
 ):
     # Every typed error either driver can raise is printed as one ERROR line
     # on stderr with exit status 1 -- never a traceback. Plain ValueError and
     # TypeError from a role body are handled at the driver boundary.
-    argv = ["deploy", str(valid_inventory), str(example_deploy_path), "deploy", "--yes"]
-    if mode == "waves":
+    if mode == "wave":
         stub = StubWavesDriver(error=error)
         monkeypatch.setattr(main_module, "execute_waves", stub)
-        argv[0] = "waves"
+        argv = ["wave", str(valid_inventory), "cargo.provision", "--yes"]
     else:
         stub = StubDriver(error=error)
         monkeypatch.setattr(main_module, "execute", stub)
+        argv = ["operation", str(valid_inventory), "cargo.Packages", "--yes"]
     exit_code = main(argv)
     assert exit_code == 1
     err = capsys.readouterr().err
     assert "ERROR:" in err and str(error) in err
 
 
-def test_multiline_driver_error_is_flattened(
-    valid_inventory, example_deploy_path, monkeypatch, capsys
-):
-    stub = StubDriver(error=ValueError("first line\nsecond line"))
-    monkeypatch.setattr(main_module, "execute", stub)
-    exit_code = main(
-        ["deploy", str(valid_inventory), str(example_deploy_path), "deploy", "--yes"]
-    )
-    assert exit_code == 1
-    err = capsys.readouterr().err
-    lines = [line for line in err.splitlines() if line.strip()]
-    assert len(lines) == 1
-    assert "ERROR:" in err and "first line second line" in err
-
-
 def test_empty_driver_error_uses_exception_type(
-    valid_inventory, example_deploy_path, monkeypatch, capsys
+    valid_inventory, monkeypatch, capsys
 ):
     stub = StubDriver(error=ValueError())
     monkeypatch.setattr(main_module, "execute", stub)
     exit_code = main(
-        ["deploy", str(valid_inventory), str(example_deploy_path), "deploy", "--yes"]
+        ["operation", str(valid_inventory), "cargo.Packages", "--yes"]
     )
     assert exit_code == 1
     err = capsys.readouterr().err
@@ -417,12 +311,14 @@ def test_empty_driver_error_uses_exception_type(
 
 
 def test_cli_bug_type_error_still_shows_a_traceback(
-    valid_inventory, example_deploy_path, monkeypatch
+    valid_inventory, monkeypatch
 ):
     # The ValueError/TypeError catch is scoped to the driver boundary, so a
     # bug of either type in the CLI's own formatting code is not hidden.
     class BrokenReport:
-        def tree(self):
+        def tree(
+            self, *, show_outcomes: bool = True, show_commands: bool = False
+        ):
             raise TypeError("bug in formatter")
 
     async def stub(inventory, deploy, dry=False, *, on_trace=None):
@@ -432,31 +328,30 @@ def test_cli_bug_type_error_still_shows_a_traceback(
     with pytest.raises(TypeError, match="bug in formatter"):
         main(
             [
-                "waves",
+                "wave",
                 str(valid_inventory),
-                str(example_deploy_path),
-                "deploy",
+                "cargo.provision",
                 "--yes",
             ]
         )
 
 
 def test_keyboard_interrupt_exits_one(
-    valid_inventory, example_deploy_path, monkeypatch, capsys
+    valid_inventory, monkeypatch, capsys
 ):
     stub = StubDriver(error=KeyboardInterrupt())
     monkeypatch.setattr(main_module, "execute", stub)
     exit_code = main(
-        ["deploy", str(valid_inventory), str(example_deploy_path), "deploy", "--yes"]
+        ["operation", str(valid_inventory), "cargo.Packages", "--yes"]
     )
     assert exit_code == 1
     assert "Interrupted" in capsys.readouterr().err
 
 
 def test_inventory_banner_is_not_printed(
-    valid_inventory, example_deploy_path, driver, capsys
+    valid_inventory, driver, capsys
 ):
-    main(["deploy", str(valid_inventory), str(example_deploy_path), "deploy", "--dry"])
+    main(["operation", str(valid_inventory), "cargo.Packages", "--dry"])
     out = capsys.readouterr().out
     assert "Inventory loaded" not in out
     assert str(valid_inventory) not in out
@@ -466,114 +361,9 @@ def test_inventory_banner_is_not_printed(
 def test_usage_error_propagates_as_system_exit(driver):
     # Missing arguments: argparse exits with status 2 before anything loads.
     with pytest.raises(SystemExit) as excinfo:
-        main(["deploy", "inventory.json"])
+        main(["wave", "inventory.json"])
     assert excinfo.value.code == 2
     assert driver.calls == []
-
-
-# ---------------------------------------------------------------------------
-# waves action: barrier-aware role deploys through run_waves
-# ---------------------------------------------------------------------------
-
-
-def test_waves_dry_runs_one_wave_preview(
-    valid_inventory, example_deploy_path, driver, waves_driver, capsys
-):
-    exit_code = main(
-        ["waves", str(valid_inventory), str(example_deploy_path), "deploy", "--dry"]
-    )
-    assert exit_code == 0
-    assert [call["dry"] for call in waves_driver.calls] == [True]
-    assert driver.calls == []  # the two-phase driver is never called
-    out = capsys.readouterr().out
-    assert (
-        "--> Preview (wave driver, --dry: resolves fact barriers; stops at the "
-        "first barrier it cannot resolve):"
-        in out
-    )
-    assert "unknown until run" in out
-    assert "Run log" not in out
-
-
-def test_waves_dry_passes_inventory_and_deploy(
-    valid_inventory, example_deploy_path, waves_driver
-):
-    main(
-        ["waves", str(valid_inventory), str(example_deploy_path), "deploy", "--dry"]
-    )
-    call = waves_driver.calls[0]
-    assert call["inventory"] == [VALID_ENTRY]
-    assert callable(call["deploy"])
-
-
-def test_waves_yes_runs_apply_without_prompt(
-    valid_inventory, example_deploy_path, waves_driver, capsys, monkeypatch
-):
-    def no_prompt(prompt):
-        raise AssertionError("prompted even though --yes was given")
-
-    monkeypatch.setattr("builtins.input", no_prompt)
-    exit_code = main(
-        ["waves", str(valid_inventory), str(example_deploy_path), "deploy", "--yes"]
-    )
-    assert exit_code == 0
-    assert [call["dry"] for call in waves_driver.calls] == [False]
-    out = capsys.readouterr().out
-    assert "--> Skipping change detection" in out
-    assert "--> Wave tree (apply phase):" in out
-    assert "--> Results:" in out
-    assert "Detected changes" not in out
-
-
-def test_waves_default_previews_labels_partial_and_runs_apply(
-    valid_inventory, example_deploy_path, waves_driver, capsys, monkeypatch
-):
-    answers = iter(["y"])
-    prompts = []
-
-    def fake_input(prompt):
-        prompts.append(prompt)
-        return next(answers)
-
-    monkeypatch.setattr("builtins.input", fake_input)
-    exit_code = main(["waves", str(valid_inventory), str(example_deploy_path), "deploy"])
-    assert exit_code == 0
-    assert [call["dry"] for call in waves_driver.calls] == [True, False]
-    out = capsys.readouterr().out
-    assert (
-        "partial preview: resolves fact barriers; stops at the first barrier "
-        "it cannot resolve"
-    ) in out
-    assert "skip this step with -y" in out
-    assert "first barrier it cannot resolve" in out
-    assert any("Execute?" in prompt for prompt in prompts)
-    assert "--> Wave tree (apply phase):" in out
-    assert "--> Results:" in out
-
-
-def test_waves_default_decline_executes_nothing(
-    valid_inventory, example_deploy_path, waves_driver, capsys, monkeypatch
-):
-    monkeypatch.setattr("builtins.input", lambda prompt: "n")
-    exit_code = main(["waves", str(valid_inventory), str(example_deploy_path), "deploy"])
-    assert exit_code == 0
-    assert [call["dry"] for call in waves_driver.calls] == [True]
-    out = capsys.readouterr().out
-    assert "Aborted: no changes were executed." in out
-    assert "Wave tree (apply phase)" not in out
-
-
-def test_waves_default_closed_stdin_declines(
-    valid_inventory, example_deploy_path, waves_driver, capsys, monkeypatch
-):
-    def closed_stdin(prompt):
-        raise EOFError
-
-    monkeypatch.setattr("builtins.input", closed_stdin)
-    exit_code = main(["waves", str(valid_inventory), str(example_deploy_path), "deploy"])
-    assert exit_code == 0
-    assert [call["dry"] for call in waves_driver.calls] == [True]
-    assert "Aborted: no changes were executed." in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -729,6 +519,19 @@ def test_wave_default_decline_executes_nothing(
     out = capsys.readouterr().out
     assert "Aborted: no changes were executed." in out
     assert "Wave tree (apply phase)" not in out
+
+
+def test_wave_default_closed_stdin_declines(
+    valid_inventory, waves_driver, capsys, monkeypatch
+):
+    def closed_stdin(prompt):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", closed_stdin)
+    exit_code = main(["wave", str(valid_inventory), "cargo.provision"])
+    assert exit_code == 0
+    assert [call["dry"] for call in waves_driver.calls] == [True]
+    assert "Aborted: no changes were executed." in capsys.readouterr().out
 
 
 def test_wave_uses_inventory_roles_and_decoded_overrides(
@@ -928,289 +731,19 @@ def test_wave_async_role_factory_failure_reports_error_before_execution(
 
 
 # ---------------------------------------------------------------------------
-# configure(inventory) module hook
+# -D/--define usage errors
 # ---------------------------------------------------------------------------
 
 
-def test_configure_hook_receives_loaded_inventory(
-    valid_inventory, tmp_path, driver
-):
-    deploy_file = tmp_path / "hooked_deploy.py"
-    deploy_file.write_text(
-        "SEEN = []\n\n\n"
-        "def configure(inventory):\n"
-        "    SEEN.append(inventory)\n\n\n"
-        "def deploy(host):\n"
-        "    yield None\n",
-        encoding="utf-8",
-    )
-    exit_code = main(["deploy", str(valid_inventory), str(deploy_file), "deploy", "--dry"])
-    assert exit_code == 0
-    deploy = driver.calls[0]["deploy"]
-    assert deploy.__globals__["SEEN"] == [[VALID_ENTRY]]
-
-
-def test_configure_hook_error_is_reported(
-    valid_inventory, tmp_path, driver, capsys
-):
-    deploy_file = tmp_path / "raising_hook.py"
-    deploy_file.write_text(
-        "def configure(inventory):\n"
-        "    raise ValueError('bad role variable')\n\n\n"
-        "def deploy(host):\n"
-        "    yield None\n",
-        encoding="utf-8",
-    )
-    exit_code = main(["deploy", str(valid_inventory), str(deploy_file), "deploy", "--dry"])
-    assert exit_code == 1
-    assert driver.calls == []  # never executed
-    err = capsys.readouterr().err
-    assert "ERROR:" in err and "bad role variable" in err
-    assert "configure()" in err and str(deploy_file) in err
-
-
-def test_waves_deploy_with_configure_hook_and_role_signature(
-    valid_inventory, tmp_path, waves_driver
-):
-    deploy_file = tmp_path / "hooked_role.py"
-    deploy_file.write_text(
-        "from collections.abc import Generator\n"
-        "from reemote import Host, StageItem\n\n"
-        "VARS = []\n"
-        "OVERRIDES = None\n\n\n"
-        "def configure(inventory, overrides):\n"
-        "    global OVERRIDES\n"
-        "    VARS.append(inventory)\n"
-        "    OVERRIDES = overrides\n\n\n"
-        "def deploy(host: Host) -> Generator[StageItem]:\n"
-        "    yield None\n",
-        encoding="utf-8",
-    )
-    exit_code = main(
-        [
-            "waves",
-            str(valid_inventory),
-            str(deploy_file),
-            "deploy",
-            "--dry",
-            "-D",
-            "listen_port=8080",
-        ]
-    )
-    assert exit_code == 0
-    call = waves_driver.calls[0]
-    assert call["inventory"] == [VALID_ENTRY]
-    globals_ = call["deploy"].__globals__
-    assert globals_["VARS"] == [[VALID_ENTRY]]
-    assert globals_["OVERRIDES"] == {"listen_port": "8080"}
-
-
-def test_define_overrides_reach_resolve_vars_with_last_wins(
-    valid_inventory, tmp_path, driver
-):
-    deploy_file = tmp_path / "override_role.py"
-    deploy_file.write_text(
-        "from reemote import resolve_vars\n"
-        "from reemote.roles import ApacheVars\n\n"
-        "VARS = None\n\n\n"
-        "def configure(inventory, overrides):\n"
-        "    global VARS\n"
-        "    VARS = resolve_vars(\n"
-        "        ApacheVars, 'apache', inventory, overrides=overrides\n"
-        "    )\n\n\n"
-        "def deploy(host):\n"
-        "    yield None\n",
-        encoding="utf-8",
-    )
-    exit_code = main(
-        [
-            "deploy",
-            str(valid_inventory),
-            str(deploy_file),
-            "deploy",
-            "--dry",
-            "-D",
-            "listen_port=8080",
-            "-D",
-            "state=restarted",
-            "--define",
-            "listen_port=9090",
-        ]
-    )
-    assert exit_code == 0
-    vars_set = driver.calls[0]["deploy"].__globals__["VARS"]
-    # Raw string values are coerced by the role model's pydantic schema, and a
-    # repeated -D key is last-wins.
-    assert vars_set["ubuntu26"].listen_port == 9090
-    assert vars_set["ubuntu26"].state == "restarted"
-
-
-def test_define_sequence_overrides_reach_configure_hook(
-    valid_inventory, tmp_path, waves_driver
-):
-    deploy_file = tmp_path / "sequence_hook.py"
-    deploy_file.write_text(
-        "OVERRIDES = None\n\n\n"
-        "def configure(inventory, overrides):\n"
-        "    global OVERRIDES\n"
-        "    OVERRIDES = overrides\n\n\n"
-        "def deploy(host):\n"
-        "    yield None\n",
-        encoding="utf-8",
-    )
-    exit_code = main(
-        [
-            "waves",
-            str(valid_inventory),
-            str(deploy_file),
-            "deploy",
-            "--dry",
-            "-D",
-            "mods_enabled=rewrite,ssl",
-            "-D",
-            'ignoreip=("127.0.0.1/8", "::1")',
-        ]
-    )
-    assert exit_code == 0
-    overrides = waves_driver.calls[0]["deploy"].__globals__["OVERRIDES"]
-    assert overrides == {
-        "mods_enabled": ["rewrite", "ssl"],
-        "ignoreip": ("127.0.0.1/8", "::1"),
-    }
-
-
-def test_define_sequence_overrides_reach_resolve_vars(
-    valid_inventory, tmp_path, driver
-):
-    deploy_file = tmp_path / "sequence_role.py"
-    deploy_file.write_text(
-        "from reemote import resolve_vars\n"
-        "from reemote.roles import ApacheVars\n\n"
-        "VARS = None\n\n\n"
-        "def configure(inventory, overrides):\n"
-        "    global VARS\n"
-        "    VARS = resolve_vars(\n"
-        "        ApacheVars, 'apache', inventory, overrides=overrides\n"
-        "    )\n\n\n"
-        "def deploy(host):\n"
-        "    yield None\n",
-        encoding="utf-8",
-    )
-    exit_code = main(
-        [
-            "deploy",
-            str(valid_inventory),
-            str(deploy_file),
-            "deploy",
-            "--dry",
-            "-D",
-            "mods_enabled=rewrite,ssl",
-            "-D",
-            'mods_disabled=("autoindex", "status")',
-            "-D",
-            'conf_disabled=["/etc/a.conf", "/etc/b.conf"]',
-            "-D",
-            "conf_enabled=[]",
-        ]
-    )
-    assert exit_code == 0
-    vars_set = driver.calls[0]["deploy"].__globals__["VARS"]
-    apache = vars_set["ubuntu26"]
-    assert apache.mods_enabled == ("rewrite", "ssl")
-    assert apache.mods_disabled == ("autoindex", "status")
-    assert apache.conf_disabled == ("/etc/a.conf", "/etc/b.conf")
-    assert apache.conf_enabled == ()
-
-
-def test_define_without_configure_hook_reports_and_exits_one(
-    valid_inventory, example_deploy_path, driver, capsys
-):
-    exit_code = main(
-        [
-            "deploy",
-            str(valid_inventory),
-            str(example_deploy_path),
-            "deploy",
-            "--dry",
-            "-D",
-            "listen_port=8080",
-        ]
-    )
-    assert exit_code == 1
-    assert driver.calls == []  # never executed
-    err = capsys.readouterr().err
-    assert "ERROR:" in err and "configure(inventory, overrides)" in err
-
-
-def test_define_with_one_parameter_hook_reports_and_exits_one(
-    valid_inventory, tmp_path, driver, capsys
-):
-    deploy_file = tmp_path / "one_arg_hook.py"
-    deploy_file.write_text(
-        "def configure(inventory):\n"
-        "    pass\n\n\n"
-        "def deploy(host):\n"
-        "    yield None\n",
-        encoding="utf-8",
-    )
-    exit_code = main(
-        [
-            "deploy",
-            str(valid_inventory),
-            str(deploy_file),
-            "deploy",
-            "--dry",
-            "-D",
-            "listen_port=8080",
-        ]
-    )
-    assert exit_code == 1
-    assert driver.calls == []  # never executed
-    err = capsys.readouterr().err
-    assert "ERROR:" in err and "overrides cannot be passed" in err
-
-
-def test_malformed_define_is_a_usage_error(driver, capsys):
+def test_malformed_define_is_a_usage_error(waves_driver, capsys):
     with pytest.raises(SystemExit) as excinfo:
-        main(["deploy", "inventory.json", "deploy.py", "deploy", "-D", "listen_port"])
+        main(["wave", "inventory.json", "cargo.provision", "-D", "listen_port"])
     assert excinfo.value.code == 2
-    assert driver.calls == []
+    assert waves_driver.calls == []
     err = capsys.readouterr().err
     assert "invalid -D/--define value" in err
     assert "expected KEY=VALUE" in err
     assert "use KEY= for an empty value" in err
-
-
-def test_bad_define_validation_error_is_one_line(
-    valid_inventory, tmp_path, driver, capsys
-):
-    deploy_file = tmp_path / "bad_override_role.py"
-    deploy_file.write_text(
-        "from reemote.roles import ApacheVars\n\n\n"
-        "def configure(inventory, overrides):\n"
-        "    ApacheVars.model_validate({'listen_port': overrides['listen_port']})\n\n\n"
-        "def deploy(host):\n"
-        "    yield None\n",
-        encoding="utf-8",
-    )
-    exit_code = main(
-        [
-            "deploy",
-            str(valid_inventory),
-            str(deploy_file),
-            "deploy",
-            "--dry",
-            "-D",
-            "listen_port=not-a-number",
-        ]
-    )
-    assert exit_code == 1
-    assert driver.calls == []  # never executed
-    err = capsys.readouterr().err
-    lines = [line for line in err.splitlines() if line.strip()]
-    assert len(lines) == 1
-    assert "ERROR:" in err and "error in configure()" in err
-    assert "valid integer" in err
 
 
 # ---------------------------------------------------------------------------
@@ -1753,17 +1286,11 @@ def _emit_trace_events(on_trace):
 
 
 def test_verbosity_off_passes_a_silent_trace_printer(
-    valid_inventory, example_deploy_path, driver, waves_driver, fact_driver
+    valid_inventory, waves_driver, fact_driver
 ):
-    main(
-        ["deploy", str(valid_inventory), str(example_deploy_path), "deploy", "--dry"]
-    )
-    main(
-        ["waves", str(valid_inventory), str(example_deploy_path), "deploy", "--dry"]
-    )
+    main(["wave", str(valid_inventory), "cargo.provision", "--dry"])
     main(["fact", str(valid_inventory), "cargo.CargoPackages"])
     for trace in (
-        driver.calls[0]["on_trace"],
         waves_driver.calls[0]["on_trace"],
         fact_driver.calls[0]["on_trace"],
     ):
@@ -1781,23 +1308,12 @@ def test_verbosity_off_passes_a_silent_trace_printer(
 )
 def test_verbosity_passes_trace_printer_to_every_driver(
     valid_inventory,
-    example_deploy_path,
     driver,
     waves_driver,
     fact_driver,
     flags,
     expected,
 ):
-    main(
-        [
-            "deploy",
-            *flags,
-            str(valid_inventory),
-            str(example_deploy_path),
-            "deploy",
-            "--dry",
-        ]
-    )
     main(
         [
             "operation",
@@ -1809,18 +1325,16 @@ def test_verbosity_passes_trace_printer_to_every_driver(
     )
     main(
         [
-            "waves",
+            "wave",
             *flags,
             str(valid_inventory),
-            str(example_deploy_path),
-            "deploy",
+            "cargo.provision",
             "--dry",
         ]
     )
     main(["fact", *flags, str(valid_inventory), "cargo.CargoPackages"])
     traces = [
         driver.calls[0]["on_trace"],
-        driver.calls[1]["on_trace"],
         waves_driver.calls[0]["on_trace"],
         fact_driver.calls[0]["on_trace"],
     ]
@@ -1840,7 +1354,6 @@ def test_verbosity_passes_trace_printer_to_every_driver(
 )
 def test_verbosity_trace_output_is_cumulative_for_every_action(
     valid_inventory,
-    example_deploy_path,
     monkeypatch,
     capsys,
     flags,
@@ -1868,20 +1381,7 @@ def test_verbosity_trace_output_is_cumulative_for_every_action(
     monkeypatch.setattr(main_module, "execute_fact", fact_stub)
 
     invocations = [
-        [
-            "deploy",
-            str(valid_inventory),
-            str(example_deploy_path),
-            "deploy",
-            "--dry",
-        ],
-        [
-            "waves",
-            str(valid_inventory),
-            str(example_deploy_path),
-            "deploy",
-            "--dry",
-        ],
+        ["wave", str(valid_inventory), "cargo.provision", "--dry"],
         ["fact", str(valid_inventory), "cargo.CargoPackages"],
         ["operation", str(valid_inventory), "cargo.Packages", "--dry"],
     ]
@@ -1903,7 +1403,6 @@ def test_verbosity_trace_output_is_cumulative_for_every_action(
 @pytest.mark.parametrize("flags", [[], ["-v"], ["-vv"], ["-vvv"]])
 def test_failed_command_output_is_shown_on_stderr_at_every_verbosity(
     valid_inventory,
-    example_deploy_path,
     monkeypatch,
     capsys,
     flags,
@@ -1930,10 +1429,9 @@ def test_failed_command_output_is_shown_on_stderr_at_every_verbosity(
     assert (
         main(
             [
-                "deploy",
+                "operation",
                 str(valid_inventory),
-                str(example_deploy_path),
-                "deploy",
+                "cargo.Packages",
                 "--yes",
                 *flags,
             ]
@@ -1947,3 +1445,76 @@ def test_failed_command_output_is_shown_on_stderr_at_every_verbosity(
     assert "    [ubuntu26] E: Unable to locate package ripgrep" in err
     assert "ERROR:" in err
     assert ">>> apt-get install ripgrep" not in captured.out
+
+
+def test_wave_dry_hides_barrier_outcomes_without_verbose(
+    valid_inventory, waves_driver, capsys
+):
+    exit_code = main(
+        ["wave", str(valid_inventory), "cargo.provision", "--dry"]
+    )
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "barrier: probe" not in out
+    assert "unknown until run" in out
+    assert waves_driver.reports[0].show_outcomes_calls == [False]
+
+
+def test_wave_dry_shows_barrier_outcomes_with_verbose(
+    valid_inventory, waves_driver, capsys
+):
+    exit_code = main(
+        ["wave", "-v", str(valid_inventory), "cargo.provision", "--dry"]
+    )
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "barrier: probe → True" in out
+    assert waves_driver.reports[0].show_outcomes_calls == [True]
+
+
+def test_wave_preview_and_apply_follow_verbosity(
+    valid_inventory, waves_driver, capsys, monkeypatch
+):
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    exit_code = main(
+        ["wave", str(valid_inventory), "cargo.provision"]
+    )
+    assert exit_code == 0
+    assert [r.show_outcomes_calls for r in waves_driver.reports] == [
+        [False],
+        [False],
+    ]
+    assert "barrier: probe" not in capsys.readouterr().out
+
+    waves_driver.reports.clear()
+    exit_code = main(
+        ["wave", "-v", str(valid_inventory), "cargo.provision"]
+    )
+    assert exit_code == 0
+    assert [r.show_outcomes_calls for r in waves_driver.reports] == [
+        [True],
+        [True],
+    ]
+    assert "barrier: probe → True" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flags", [[], ["-v"], ["-vv"], ["-vvv"]])
+def test_wave_tree_omits_generated_commands_at_every_verbosity(
+    valid_inventory, waves_driver, capsys, monkeypatch, flags
+):
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    exit_code = main(
+        [
+            "wave",
+            *flags,
+            str(valid_inventory),
+            "cargo.provision",
+        ]
+    )
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "$ sudo anything" not in out
+    assert [r.show_commands_calls for r in waves_driver.reports] == [
+        [False],
+        [False],
+    ]

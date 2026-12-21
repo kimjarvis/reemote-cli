@@ -3,14 +3,14 @@
 
 """Tests for ``reemote_cli.cli``: argument parsing and validation.
 
-Covers the ``reemote ACTION INVENTORY DEPLOY_FILE DEPLOY_FUNCTION`` form for
-the ``deploy`` and ``waves`` action keywords, the ``reemote wave INVENTORY
-MODULE.WAVE`` form for the ``wave`` action, the ``reemote fact INVENTORY
-MODULE.FACT`` form for the ``fact`` action, the ``reemote operation INVENTORY
-MODULE.OPERATION`` form for the ``operation`` action, ``--yes``, ``--dry``, the
-``-D``/``--define`` overrides and fact/operation parameters, rejection of the
-dropped ``--inventory`` and ``--waves`` spellings, and the standard ``--help``
-/ ``--version`` plumbing.
+Covers the ``reemote wave INVENTORY MODULE.WAVE`` form for the ``wave``
+action, the ``reemote local INVENTORY LOCAL_FILE LOCAL_WAVE`` form for the
+``local`` action, the ``reemote fact INVENTORY MODULE.FACT`` form for the
+``fact`` action, the ``reemote operation INVENTORY MODULE.OPERATION`` form
+for the ``operation`` action, ``--yes``, ``--dry``, the ``-D``/``--define``
+overrides and fact/operation parameters, rejection of the removed ``waves``
+action and of the dropped ``--inventory`` and ``--waves`` spellings, and the
+standard ``--help`` / ``--version`` plumbing.
 """
 
 import pytest
@@ -19,20 +19,11 @@ from reemote_cli import __version__
 from reemote_cli.cli import build_parser, parse_args
 
 
-def test_all_positional_arguments():
-    args = parse_args(["deploy", "inventory.json", "deploy.py", "deploy"])
-    assert args.action == "deploy"
-    assert args.inventory == "inventory.json"
-    assert args.deploy_file == "deploy.py"
-    assert args.deploy_function == "deploy"
-
-
-def test_waves_action():
-    args = parse_args(["waves", "inventory.json", "deploy.py", "deploy"])
-    assert args.action == "waves"
-    assert args.inventory == "inventory.json"
-    assert args.deploy_file == "deploy.py"
-    assert args.deploy_function == "deploy"
+def test_waves_action_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        parse_args(["waves", "inventory.json", "deploy.py", "deploy"])
+    assert excinfo.value.code == 2
+    assert "invalid choice: 'waves'" in capsys.readouterr().err
 
 
 def test_fact_action_takes_third_positional_as_fact_name():
@@ -112,7 +103,7 @@ def test_fact_extra_positional_is_a_usage_error(capsys):
 
 
 @pytest.mark.parametrize("flag", ["--dry", "--yes", "-y"])
-def test_fact_rejects_deploy_only_flags(capsys, flag):
+def test_fact_rejects_dry_and_yes_flags(capsys, flag):
     with pytest.raises(SystemExit) as excinfo:
         parse_args(["fact", "inventory.json", "cargo.CargoPackages", flag])
     assert excinfo.value.code == 2
@@ -202,7 +193,7 @@ def test_operation_extra_positional_is_a_usage_error(capsys):
 
 
 @pytest.mark.parametrize("flag", ["--dry", "--yes", "-y"])
-def test_operation_accepts_deploy_flags(flag):
+def test_operation_accepts_dry_and_yes_flags(flag):
     args = parse_args(["operation", "inventory.json", "cargo.Packages", flag])
     if flag == "--dry":
         assert args.dry is True and args.yes is False
@@ -255,7 +246,7 @@ def test_wave_action_with_define_keeps_raw_scalar_values():
     assert args.override_items == [("present", "True")]
 
 
-def test_wave_define_sequence_spellings_decode_like_deploy_and_waves():
+def test_wave_define_sequence_spellings_decode_sequences():
     args = parse_args(
         [
             "wave",
@@ -305,7 +296,7 @@ def test_wave_extra_positional_is_a_usage_error(capsys):
 
 
 @pytest.mark.parametrize("flag", ["--dry", "--yes", "-y"])
-def test_wave_accepts_deploy_flags(flag):
+def test_wave_accepts_dry_and_yes_flags(flag):
     args = parse_args(["wave", "inventory.json", "cargo.provision", flag])
     if flag == "--dry":
         assert args.dry is True and args.yes is False
@@ -313,8 +304,108 @@ def test_wave_accepts_deploy_flags(flag):
         assert args.yes is True and args.dry is False
 
 
+def test_local_action_takes_file_and_wave_name():
+    args = parse_args(
+        ["local", "inventory.json", "develop/hello.py", "hello"]
+    )
+    assert args.action == "local"
+    assert args.inventory == "inventory.json"
+    assert args.deploy_file == "develop/hello.py"
+    assert args.deploy_function == "hello"
+    assert args.fact_name is None
+    assert args.operation_name is None
+    assert args.wave_name is None
+    assert args.overrides == {}
+    assert args.override_items == []
+    assert args.dry is False and args.yes is False
+
+
+def test_local_define_decodes_sequences_and_keeps_scalars():
+    args = parse_args(
+        [
+            "local",
+            "inventory.json",
+            "develop/hello.py",
+            "hello",
+            "-D",
+            "present=True",
+            "-D",
+            "tags=cli-a,cli-b",
+        ]
+    )
+    assert args.overrides == {
+        "present": "True",
+        "tags": ["cli-a", "cli-b"],
+    }
+    assert args.override_items == [
+        ("present", "True"),
+        ("tags", "cli-a,cli-b"),
+    ]
+
+
+def test_local_define_between_positionals_is_last_wins():
+    args = parse_args(
+        [
+            "local",
+            "-D",
+            "present=False",
+            "inventory.json",
+            "develop/hello.py",
+            "hello",
+            "--define",
+            "present=True",
+        ]
+    )
+    assert args.deploy_file == "develop/hello.py"
+    assert args.deploy_function == "hello"
+    assert args.overrides == {"present": "True"}
+    assert args.override_items == [("present", "False"), ("present", "True")]
+
+
+def test_local_missing_wave_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        parse_args(["local", "inventory.json", "develop/hello.py"])
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    error_line = [line for line in err.splitlines() if "error:" in line][-1]
+    assert "LOCAL_WAVE" in error_line
+    assert "DEPLOY_FUNCTION" not in error_line
+
+
+def test_local_missing_file_and_wave_are_usage_errors(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        parse_args(["local", "inventory.json"])
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    error_line = [line for line in err.splitlines() if "error:" in line][-1]
+    assert "LOCAL_FILE" in error_line
+    assert "LOCAL_WAVE" in error_line
+    assert "DEPLOY_FILE" not in error_line
+    assert "DEPLOY_FUNCTION" not in error_line
+
+
+def test_local_extra_positional_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        parse_args(
+            ["local", "inventory.json", "develop/hello.py", "hello", "extra"]
+        )
+    assert excinfo.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--dry", "--yes", "-y"])
+def test_local_accepts_dry_and_yes_flags(flag):
+    args = parse_args(
+        ["local", "inventory.json", "develop/hello.py", "hello", flag]
+    )
+    if flag == "--dry":
+        assert args.dry is True and args.yes is False
+    else:
+        assert args.yes is True and args.dry is False
+
+
 def test_defaults_are_off():
-    args = parse_args(["deploy", "inventory.json", "deploy.py", "deploy"])
+    args = parse_args(["local", "inventory.json", "develop/hello.py", "hello"])
     assert args.yes is False
     assert args.dry is False
     assert args.verbosity == 0
@@ -324,7 +415,7 @@ def test_defaults_are_off():
 
 def test_unknown_action_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as excinfo:
-        parse_args(["run", "inventory.json", "deploy.py", "deploy"])
+        parse_args(["run", "inventory.json", "develop/hello.py", "hello"])
     assert excinfo.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
 
@@ -333,42 +424,27 @@ def test_legacy_argument_order_is_a_usage_error(capsys):
     # The old form without an ACTION keyword is refused: the first positional
     # is now the action keyword.
     with pytest.raises(SystemExit) as excinfo:
-        parse_args(["inventory.json", "deploy.py", "deploy"])
+        parse_args(["inventory.json", "develop/hello.py", "hello"])
     assert excinfo.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
 
 
 def test_legacy_inventory_flag_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as excinfo:
-        parse_args(["deploy", "--inventory", "inventory.json", "deploy.py", "deploy"])
+        parse_args(["local", "--inventory", "inventory.json", "develop/hello.py", "hello"])
     assert excinfo.value.code == 2
 
 
 def test_legacy_short_inventory_flag_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as excinfo:
-        parse_args(["deploy", "-i", "inventory.json", "deploy.py", "deploy"])
+        parse_args(["local", "-i", "inventory.json", "develop/hello.py", "hello"])
     assert excinfo.value.code == 2
 
 
 def test_legacy_waves_flag_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as excinfo:
-        parse_args(["deploy", "inventory.json", "deploy.py", "deploy", "--waves"])
+        parse_args(["local", "inventory.json", "develop/hello.py", "hello", "--waves"])
     assert excinfo.value.code == 2
-
-
-def test_missing_deploy_function_is_a_usage_error(capsys):
-    with pytest.raises(SystemExit) as excinfo:
-        parse_args(["deploy", "inventory.json", "deploy.py"])
-    assert excinfo.value.code == 2
-    assert "DEPLOY_FUNCTION" in capsys.readouterr().err
-
-
-def test_missing_arguments_is_a_usage_error(capsys):
-    with pytest.raises(SystemExit) as excinfo:
-        parse_args(["deploy", "inventory.json"])
-    assert excinfo.value.code == 2
-    err = capsys.readouterr().err
-    assert "DEPLOY_FILE" in err and "DEPLOY_FUNCTION" in err
 
 
 def test_no_arguments_at_all_is_a_usage_error():
@@ -378,41 +454,41 @@ def test_no_arguments_at_all_is_a_usage_error():
 
 
 def test_yes_long_flag():
-    args = parse_args(["deploy", "--yes", "inventory.json", "deploy.py", "deploy"])
+    args = parse_args(["local", "--yes", "inventory.json", "develop/hello.py", "hello"])
     assert args.yes is True
 
 
 def test_yes_short_flag():
-    args = parse_args(["deploy", "-y", "inventory.json", "deploy.py", "deploy"])
+    args = parse_args(["local", "-y", "inventory.json", "develop/hello.py", "hello"])
     assert args.yes is True
 
 
 def test_dry_flag():
-    args = parse_args(["deploy", "--dry", "inventory.json", "deploy.py", "deploy"])
+    args = parse_args(["local", "--dry", "inventory.json", "develop/hello.py", "hello"])
     assert args.dry is True
 
 
 def test_dry_and_yes_can_combine():
     args = parse_args(
-        ["deploy", "--dry", "--yes", "inventory.json", "deploy.py", "deploy"]
+        ["local", "--dry", "--yes", "inventory.json", "develop/hello.py", "hello"]
     )
     assert args.dry is True and args.yes is True
 
 
-def test_waves_action_combines_with_dry():
-    args = parse_args(["waves", "--dry", "inventory.json", "deploy.py", "deploy"])
-    assert args.action == "waves" and args.dry is True
+def test_local_action_combines_with_dry():
+    args = parse_args(["local", "--dry", "inventory.json", "develop/hello.py", "hello"])
+    assert args.action == "local" and args.dry is True
     assert args.yes is False
 
 
-def test_waves_action_combines_with_yes():
-    args = parse_args(["waves", "inventory.json", "deploy.py", "deploy", "--yes"])
-    assert args.action == "waves" and args.yes is True
+def test_local_action_combines_with_yes():
+    args = parse_args(["local", "inventory.json", "develop/hello.py", "hello", "--yes"])
+    assert args.action == "local" and args.yes is True
 
 
 def test_define_short_flag():
     args = parse_args(
-        ["deploy", "inventory.json", "deploy.py", "deploy", "-D", "listen_port=8080"]
+        ["local", "inventory.json", "develop/hello.py", "hello", "-D", "listen_port=8080"]
     )
     assert args.overrides == {"listen_port": "8080"}
 
@@ -422,10 +498,10 @@ def test_define_long_flag():
         [
             "--define",
             "api_key=secretkey",
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
         ]
     )
     assert args.overrides == {"api_key": "secretkey"}
@@ -433,7 +509,7 @@ def test_define_long_flag():
 
 def test_define_attached_short_flag():
     args = parse_args(
-        ["deploy", "inventory.json", "deploy.py", "deploy", "-Dlisten_port=8080"]
+        ["local", "inventory.json", "develop/hello.py", "hello", "-Dlisten_port=8080"]
     )
     assert args.overrides == {"listen_port": "8080"}
 
@@ -441,10 +517,10 @@ def test_define_attached_short_flag():
 def test_define_is_repeatable_and_last_wins():
     args = parse_args(
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "-D",
             "listen_port=8080",
             "-D",
@@ -460,10 +536,10 @@ def test_define_is_repeatable_and_last_wins():
 def test_define_splits_on_first_equals_only():
     args = parse_args(
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "-D",
             "url=https://example.test/?a=b=c",
         ]
@@ -473,7 +549,7 @@ def test_define_splits_on_first_equals_only():
 
 def test_define_empty_value_is_the_empty_string():
     args = parse_args(
-        ["deploy", "inventory.json", "deploy.py", "deploy", "-D", "api_key="]
+        ["local", "inventory.json", "develop/hello.py", "hello", "-D", "api_key="]
     )
     assert args.overrides == {"api_key": ""}
 
@@ -481,7 +557,7 @@ def test_define_empty_value_is_the_empty_string():
 def test_define_without_equals_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as excinfo:
         parse_args(
-            ["deploy", "inventory.json", "deploy.py", "deploy", "-D", "secretvalue"]
+            ["local", "inventory.json", "develop/hello.py", "hello", "-D", "secretvalue"]
         )
     assert excinfo.value.code == 2
     err = capsys.readouterr().err
@@ -495,7 +571,7 @@ def test_define_without_equals_is_a_usage_error(capsys):
 def test_define_with_empty_key_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as excinfo:
         parse_args(
-            ["deploy", "inventory.json", "deploy.py", "deploy", "-D", "=secret"]
+            ["local", "inventory.json", "develop/hello.py", "hello", "-D", "=secret"]
         )
     assert excinfo.value.code == 2
     err = capsys.readouterr().err
@@ -507,28 +583,28 @@ def test_define_with_empty_key_is_a_usage_error(capsys):
     "argv",
     [
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "--",
             "-D",
             "api_key=secret",
         ],
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "--",
             "-Dapi_key=secret",
         ],
-        ["deploy", "inventory.json", "deploy.py", "deploy", "-d", "api_key=secret"],
+        ["local", "inventory.json", "develop/hello.py", "hello", "-d", "api_key=secret"],
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "--",
             "-D",
             "api_key=my secret",
@@ -547,7 +623,7 @@ def test_unrecognized_argument_errors_redact_define_values(capsys, argv):
 def test_unrecognized_argument_redacts_value_but_keeps_flag_name(capsys):
     with pytest.raises(SystemExit):
         parse_args(
-            ["deploy", "inventory.json", "deploy.py", "deploy", "--unknown=secret"]
+            ["local", "inventory.json", "develop/hello.py", "hello", "--unknown=secret"]
         )
     err = capsys.readouterr().err
     assert "--unknown=<redacted>" in err
@@ -567,7 +643,7 @@ def test_unrecognized_argument_redacts_value_but_keeps_flag_name(capsys):
 )
 def test_ignored_explicit_argument_redacts_value(capsys, flag):
     with pytest.raises(SystemExit) as excinfo:
-        parse_args(["deploy", "inventory.json", "deploy.py", "deploy", flag])
+        parse_args(["local", "inventory.json", "develop/hello.py", "hello", flag])
     assert excinfo.value.code == 2
     err = capsys.readouterr().err
     assert "ignored explicit argument" in err
@@ -585,7 +661,7 @@ def test_ignored_explicit_argument_redacts_value(capsys, flag):
 )
 def test_ambiguous_option_redacts_assignment_value(capsys, flag):
     with pytest.raises(SystemExit) as excinfo:
-        parse_args(["deploy", "inventory.json", "deploy.py", "deploy", flag])
+        parse_args(["local", "inventory.json", "develop/hello.py", "hello", flag])
     assert excinfo.value.code == 2
     err = capsys.readouterr().err
     assert "ambiguous option" in err
@@ -597,10 +673,10 @@ def test_ambiguous_option_redacts_value_containing_match_delimiter(capsys):
     with pytest.raises(SystemExit) as excinfo:
         parse_args(
             [
-                "deploy",
+                "local",
                 "inventory.json",
-                "deploy.py",
-                "deploy",
+                "develop/hello.py",
+                "hello",
                 "--d=foo could match bar",
             ]
         )
@@ -617,10 +693,10 @@ def test_ambiguous_option_redacts_value_containing_ignored_marker(capsys):
     with pytest.raises(SystemExit) as excinfo:
         parse_args(
             [
-                "deploy",
+                "local",
                 "inventory.json",
-                "deploy.py",
-                "deploy",
+                "develop/hello.py",
+                "hello",
                 "--d=secret ignored explicit argument =leak",
             ]
         )
@@ -634,57 +710,56 @@ def test_ambiguous_option_redacts_value_containing_ignored_marker(capsys):
     assert "could match --dry, --define" in err
 
 
-def test_define_works_with_waves_action():
+def test_define_works_with_local_action():
     args = parse_args(
         [
-            "waves",
+            "local",
             "inventory.json",
             "-D",
             "listen_port=8080",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
         ]
     )
-    assert args.action == "waves"
+    assert args.action == "local"
     assert args.inventory == "inventory.json"
-    assert args.deploy_file == "deploy.py"
-    assert args.deploy_function == "deploy"
+    assert args.deploy_file == "develop/hello.py"
+    assert args.deploy_function == "hello"
     assert args.overrides == {"listen_port": "8080"}
 
 
 def test_define_between_positionals():
     args = parse_args(
-        ["deploy", "inventory.json", "-D", "listen_port=8080", "deploy.py", "deploy"]
+        ["local", "inventory.json", "-D", "listen_port=8080", "develop/hello.py", "hello"]
     )
-    assert args.action == "deploy"
+    assert args.action == "local"
     assert args.inventory == "inventory.json"
-    assert args.deploy_file == "deploy.py"
-    assert args.deploy_function == "deploy"
+    assert args.deploy_file == "develop/hello.py"
+    assert args.deploy_function == "hello"
     assert args.overrides == {"listen_port": "8080"}
 
 
-def test_define_comma_value_is_a_list_for_deploy_and_waves():
-    for action in ("deploy", "waves"):
-        args = parse_args(
-            [
-                action,
-                "inventory.json",
-                "deploy.py",
-                "deploy",
-                "-D",
-                "mods_enabled=rewrite,ssl",
-            ]
-        )
-        assert args.overrides == {"mods_enabled": ["rewrite", "ssl"]}
+def test_define_comma_value_is_a_list_for_local():
+    args = parse_args(
+        [
+            "local",
+            "inventory.json",
+            "develop/hello.py",
+            "hello",
+            "-D",
+            "mods_enabled=rewrite,ssl",
+        ]
+    )
+    assert args.overrides == {"mods_enabled": ["rewrite", "ssl"]}
 
 
 def test_define_comma_list_honors_escaped_comma_and_backslash():
     args = parse_args(
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "-D",
             "keys=a\\,b,c\\\\d",
         ]
@@ -695,10 +770,10 @@ def test_define_comma_list_honors_escaped_comma_and_backslash():
 def test_define_json_array_is_a_list_with_native_elements():
     args = parse_args(
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "-D",
             "ports=[80, 443]",
         ]
@@ -709,10 +784,10 @@ def test_define_json_array_is_a_list_with_native_elements():
 def test_define_parenthesized_tuple_is_a_tuple():
     args = parse_args(
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "-D",
             'ignoreip=("127.0.0.1/8", "::1")',
         ]
@@ -723,10 +798,10 @@ def test_define_parenthesized_tuple_is_a_tuple():
 def test_define_bare_parenthesized_tuple_is_a_tuple():
     args = parse_args(
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "-D",
             "mods_disabled=(autoindex,status)",
         ]
@@ -737,10 +812,10 @@ def test_define_bare_parenthesized_tuple_is_a_tuple():
 def test_define_single_element_and_empty_sequence_literals():
     args = parse_args(
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "-D",
             "one=(ssl,)",
             "-D",
@@ -759,10 +834,10 @@ def test_define_single_element_and_empty_sequence_literals():
 def test_define_parenthesized_scalar_and_invalid_json_stay_strings():
     args = parse_args(
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "-D",
             "first=(unchanged)",
             "-D",
@@ -778,10 +853,10 @@ def test_define_parenthesized_scalar_and_invalid_json_stay_strings():
 def test_define_parenthesized_non_tuple_literals_with_commas_stay_raw():
     args = parse_args(
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "-D",
             'pattern=("a,b")',
             "-D",
@@ -800,10 +875,10 @@ def test_define_parenthesized_non_tuple_literals_with_commas_stay_raw():
 def test_define_bare_tuple_trailing_comma_whitespace_and_escaped_backslash():
     args = parse_args(
         [
-            "deploy",
+            "local",
             "inventory.json",
-            "deploy.py",
-            "deploy",
+            "develop/hello.py",
+            "hello",
             "-D",
             "one=(ssl, )",
             "-D",
@@ -847,15 +922,17 @@ def test_help_flag_shows_usage(capsys):
     out = capsys.readouterr().out
     assert "ACTION" in out
     assert "INVENTORY" in out
-    assert "DEPLOY_FILE" in out
-    assert "DEPLOY_FUNCTION" in out
+    assert "LOCAL_FILE" in out
+    assert "LOCAL_WAVE" in out
+    assert "DEPLOY_FILE" not in out
+    assert "DEPLOY_FUNCTION" not in out
     assert (
-        "deploy" in out
-        and "waves" in out
-        and "wave" in out
+        "wave" in out
+        and "local" in out
         and "fact" in out
         and "operation" in out
     )
+    assert "'waves'" not in out
     assert "WAVE_NAME" in out
     assert "MODULE.WAVE" in out
     assert "roles.apache" in out
@@ -873,7 +950,7 @@ def test_help_flag_shows_usage(capsys):
 def test_unknown_option_is_a_usage_error():
     with pytest.raises(SystemExit) as excinfo:
         parse_args(
-            ["deploy", "--not-a-flag", "inventory.json", "deploy.py", "deploy"]
+            ["local", "--not-a-flag", "inventory.json", "develop/hello.py", "hello"]
         )
     assert excinfo.value.code == 2
 
@@ -897,7 +974,7 @@ def test_build_parser_names_the_program_reemote():
 )
 def test_verbosity_count_is_repeatable_and_cumulative(flags, expected):
     args = parse_args(
-        ["deploy", *flags, "inventory.json", "deploy.py", "deploy"]
+        ["local", *flags, "inventory.json", "develop/hello.py", "hello"]
     )
     assert args.verbosity == expected
 
@@ -905,9 +982,8 @@ def test_verbosity_count_is_repeatable_and_cumulative(flags, expected):
 @pytest.mark.parametrize(
     "argv,expected",
     [
-        (["deploy", "-v", "inventory.json", "deploy.py", "deploy"], 1),
-        (["waves", "-vv", "inventory.json", "deploy.py", "deploy"], 2),
         (["wave", "-vvv", "inventory.json", "cargo.provision"], 3),
+        (["local", "-v", "inventory.json", "develop/hello.py", "hello"], 1),
         (["fact", "-vv", "inventory.json", "cargo.CargoPackages"], 2),
         (["operation", "-v", "inventory.json", "cargo.Packages"], 1),
     ],

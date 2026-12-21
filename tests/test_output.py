@@ -17,13 +17,13 @@ from reemote import (
     LogEntry,
     OperationRequest,
     PlannedOperation,
+    format_results,
+    format_table,
 )
 
 from reemote_cli.output import (
     format_apply_log,
     format_detected_changes,
-    format_results,
-    format_table,
     format_trace,
 )
 
@@ -228,7 +228,7 @@ def test_format_detected_changes_handles_unhashable_request():
 # ---------------------------------------------------------------------------
 
 
-def test_format_apply_log_groups_aligned_hosts_and_commands():
+def test_format_apply_log_groups_hosts_and_hides_commands_by_default():
     report = ApplyReport(
         log=[
             LogEntry(
@@ -257,13 +257,24 @@ def test_format_apply_log_groups_aligned_hosts_and_commands():
     assert out == (
         "--> Starting operation: Install packages\n"
         "    [web1]      Success (not installed)\n"
+        "    [dbserver1] No changes (already installed)\n"
+        "\n"
+        "--> Starting operation: Enable service\n"
+        "    [web1] No changes (already enabled)"
+    )
+    assert "$" not in out
+    _assert_plain(out)
+
+    with_commands = format_apply_log(report, show_commands=True)
+    assert with_commands == (
+        "--> Starting operation: Install packages\n"
+        "    [web1]      Success (not installed)\n"
         "        $ sudo apt-get install -y ripgrep\n"
         "    [dbserver1] No changes (already installed)\n"
         "\n"
         "--> Starting operation: Enable service\n"
         "    [web1] No changes (already enabled)"
     )
-    _assert_plain(out)
 
 
 def test_format_apply_log_skipped_entry_has_no_commands():
@@ -279,7 +290,7 @@ def test_format_apply_log_skipped_entry_has_no_commands():
             )
         ]
     )
-    out = format_apply_log(report)
+    out = format_apply_log(report, show_commands=True)
     assert out == (
         "--> Starting operation: Install packages\n"
         "    [web1] Skipped (guard failed)"
@@ -314,14 +325,14 @@ def test_format_results_summary_with_skipped_column():
         "Operation",
         "Hosts",
         "Success",
-        "Error",
         "No",
         "Change",
         "Skipped",
     ]
-    assert lines[1].split() == ["cargo.packages", "2", "1", "-", "1", "-"]
-    assert lines[2].split() == ["apt.update", "2", "-", "-", "1", "1"]
-    assert lines[3].split() == ["Grand", "total", "4", "1", "-", "2", "1"]
+    assert lines[1].split() == ["cargo.packages", "2", "1", "1", "-"]
+    assert lines[2].split() == ["apt.update", "2", "-", "1", "1"]
+    assert lines[3].split() == ["Grand", "total", "4", "1", "2", "1"]
+    assert "Error" not in out
     _assert_plain(out)
 
 
@@ -338,14 +349,17 @@ def test_format_results_omits_skipped_column_when_none_skipped():
         "Operation",
         "Hosts",
         "Success",
-        "Error",
         "No",
         "Change",
     ]
-    assert lines[1].split() == ["cargo.packages", "2", "1", "-", "1"]
-    assert lines[2].split() == ["Grand", "total", "2", "1", "-", "1"]
+    assert lines[1].split() == ["cargo.packages", "2", "1", "1"]
+    assert lines[2].split() == ["Grand", "total", "2", "1", "1"]
     assert "Skipped" not in out
     _assert_plain(out)
+
+
+def test_format_results_returns_empty_string_for_empty_report():
+    assert format_results(ApplyReport()) == ""
 
 
 # ---------------------------------------------------------------------------

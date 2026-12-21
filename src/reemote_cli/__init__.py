@@ -4,13 +4,13 @@
 """reemote-cli: a minimal, pyinfra-style CLI for the reemote library.
 
 The CLI loads a reemote inventory (a JSON list of host entries). For the
-``deploy`` and ``waves`` actions it loads a deploy callable from a Python file
-(calling its optional ``configure(inventory, overrides)`` hook so role
-variables can be resolved from the loaded inventory and ``-D``/``--define``
-overrides), and executes the deploy against the inventory with reemote's
-two-phase ``run`` driver for ``deploy`` -- prepare, then apply (``--dry`` stops
-after the plan) -- or with the barrier-aware ``run_waves`` driver for
-``waves``. For the ``fact`` action it resolves ``MODULE.FACT`` to a reemote
+``wave`` action it resolves one named reusable wave from the
+``reemote.waves`` package (or a role through the ``roles`` namespace) and
+executes it against the inventory with reemote's barrier-aware
+``run_waves`` driver. For the ``local`` action it loads a wave from a local
+Python file, resolving its pydantic role variables from the loaded inventory
+and ``-D``/``--define`` overrides, and executes it through the same
+``run_waves`` driver. For the ``fact`` action it resolves ``MODULE.FACT`` to a reemote
 fact, validates the ``-D`` parameters as its keyword arguments, gathers the
 fact on every host, and prints one host-keyed JSON block. For the
 ``operation`` action it resolves ``MODULE.OPERATION`` to a reemote operation,

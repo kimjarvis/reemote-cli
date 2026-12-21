@@ -8,18 +8,22 @@ and operations:
 
 1. Parse the arguments (``cli.parse_args``).
 2. Load and validate the inventory (``inventory.load_inventory``).
-3. For ``deploy`` and ``waves``, load and validate the deploy callable
-   (``deploy.load_deploy``), which is handed the loaded inventory and the
-   parsed ``-D``/``--define`` overrides (scalar strings, or lists/tuples
-   decoded from sequence spellings) so an optional ``configure(inventory,
-   overrides)`` hook can resolve role variables (a hook failure is reported as
-   a ``DeployLoadError`` naming the file and the hook). For ``wave``, resolve
-   the named reusable wave from the ``reemote.waves`` package (or from
-   ``reemote.roles`` for the ``roles`` namespace, e.g. ``roles.apache``),
-   inspect its factory's ``VarsSet[Model]`` parameter, resolve the wave's role
-   variables from the loaded inventory's ``roles[MODULE.WAVE]`` mapping and the
-   parsed ``-D`` overrides, and call (or await) the factory to obtain the
-   per-host deploy (``waves.make_wave_deploy``) before any host is contacted.
+3. Prepare the selected wave source and run it through the shared wave loader
+   (``wave_loader``): for ``wave``, resolve the named reusable wave from the
+   ``reemote.waves`` package (or from ``reemote.roles`` for the ``roles``
+   namespace, e.g. ``roles.apache``) with optional static validation of its
+   defining source (``waves.make_wave_deploy``); for ``local``, read and parse
+   the local Python file with :mod:`ast` before importing it
+   (``local.make_local_wave_deploy``). Both then share the same checks: the
+   optional module ``__all__`` exports, the ``def wave() -> Deploy`` or
+   ``def wave(v: VarsSet[Model]) -> Deploy`` signature and ``VarsSet`` model
+   (a wave without ``VarsSet`` takes no variables and rejects ``-D``), role
+   variable resolution from the loaded inventory's ``roles[MODULE.WAVE]`` or
+   ``roles[LOCAL_WAVE]`` mapping and the parsed ``-D`` overrides without
+   echoing input values in pydantic errors, and the strict
+   ``deploy(host: Host) -> Generator[StageItem, Any]`` callable check after
+   calling (or awaiting) the factory -- all before any host is contacted. Only
+   the wave source differs between ``wave`` and ``local``.
    For ``fact``,
    resolve the named reemote fact and validate the ``-D`` overrides as its
    keyword arguments (``facts.resolve_fact`` /
@@ -32,10 +36,10 @@ and operations:
    yields ``OperationRequest(func=operation, kwargs=..., name=...)``.
 4. Execute through the path the arguments select:
 
-   - default (and ``operation``, whose generated deploy uses the same
-     two-phase driver): reemote's ``run`` driver (``runner.execute``);
-   - ``waves`` and ``wave``: reemote's barrier-aware ``run_waves``
-     driver (``runner.execute_waves``);
+   - ``operation`` (whose generated deploy uses the two-phase
+     driver): reemote's ``run`` driver (``runner.execute``);
+   - ``wave`` and ``local``: reemote's barrier-aware
+     ``run_waves`` driver (``runner.execute_waves``);
    - ``fact``: ``reemote.gather_fact`` across every host
      (``runner.execute_fact``), printing one host-keyed JSON block.
 
@@ -50,7 +54,7 @@ and operations:
    The wave driver has no plan/apply split: its ``dry=True`` call resolves
    read-only fact barriers (``preview_fact_barriers=True``) and stops each
    host at the first barrier it cannot resolve without applying, so the
-   waves preview is labelled as partial and the prompt says so.
+   wave-driver preview is labelled as partial and the prompt says so.
 
    Every driver call also carries the ``-v``/``--verbose`` trace plumbing:
    a ``TracePrinter`` for the parsed verbosity is passed as the runner's
@@ -61,6 +65,11 @@ and operations:
    output cumulatively, in pyinfra's plain ``[host]`` style. A failed
    command always prints its command line and output at any verbosity,
    matching pyinfra, and keeping stdout clean for ``fact``'s JSON block.
+   The apply log and wave tree omit generated ``$ command`` lines; raw
+   commands appear only in the ``-vv`` trace (and failed-command output at any
+   verbosity). In the wave tree, ``-v`` also shows resolved barrier outcomes
+   (fact values and action results); without it a resolved barrier renders as
+   just its label.
 
 Every step runs inside a ``try`` block in ``main`` that turns the typed
 errors -- from the CLI's own loading and from reemote's execution on either
@@ -84,13 +93,14 @@ from reemote import (
     PrivilegeError,
     RoleRecursionError,
     RoleVarsError,
+    format_results,
 )
 
 from reemote_cli.cli import parse_args
-from reemote_cli.deploy import load_deploy
 from reemote_cli.errors import ReemoteCliError
 from reemote_cli.facts import resolve_fact, validate_fact_parameters
 from reemote_cli.inventory import load_inventory
+from reemote_cli.local import make_local_wave_deploy
 from reemote_cli.operations import (
     make_operation_deploy,
     operation_display_name,
@@ -100,7 +110,6 @@ from reemote_cli.operations import (
 from reemote_cli.output import (
     format_apply_log,
     format_detected_changes,
-    format_results,
     format_trace,
 )
 from reemote_cli.runner import execute, execute_fact, execute_waves
@@ -243,14 +252,17 @@ async def async_main(args) -> int:
         deploy = await make_wave_deploy(
             args.wave_name, inventory, args.overrides
         )
-    else:
-        deploy = load_deploy(
-            args.deploy_file, args.deploy_function, inventory, args.overrides
+    elif args.action == "local":
+        deploy = await make_local_wave_deploy(
+            args.deploy_file,
+            args.deploy_function,
+            inventory,
+            args.overrides,
         )
 
     if args.action == "fact":
         return await fact_flow(inventory, fact_cls, fact_kwargs, args)
-    if args.action in ("waves", "wave"):
+    if args.action in ("wave", "local"):
         return await waves_flow(inventory, deploy, args)
     return await run_flow(inventory, deploy, args)
 
@@ -322,15 +334,23 @@ async def run_flow(inventory: list[dict], deploy, args) -> int:
     )
     if report is not None:
         print(format_apply_log(report))
-    print("\n--> Results:")
-    if report is not None:
-        print(format_results(report))
+    results = format_results(report) if report is not None else ""
+    if results:
+        print("\n--> Results:")
+        print(results)
     return 0
 
 
 async def waves_flow(inventory: list[dict], deploy, args) -> int:
-    """Execute ``deploy`` through the barrier-aware ``run_waves`` driver."""
-    trace = TracePrinter(getattr(args, "verbosity", 0))
+    """Execute ``deploy`` through the barrier-aware ``run_waves`` driver.
+
+    Resolved barrier outcomes appear in the wave tree only at ``-v``. Generated
+    ``$ command`` lines are omitted from the tree; the full command stream is
+    the ``-vv`` trace.
+    """
+    verbosity = getattr(args, "verbosity", 0)
+    trace = TracePrinter(verbosity)
+    show_outcomes = verbosity >= 1
     if args.dry:
         # Partial preview: read-only fact barriers are resolved so planning
         # continues with their values, and each host stops at the first
@@ -340,7 +360,7 @@ async def waves_flow(inventory: list[dict], deploy, args) -> int:
             execute_waves(inventory, deploy, dry=True, on_trace=trace)
         )
         print(WAVES_DRY_HEADING)
-        print(report.tree())
+        print(report.tree(show_outcomes=show_outcomes, show_commands=False))
         return 0
 
     if not args.yes:
@@ -352,7 +372,7 @@ async def waves_flow(inventory: list[dict], deploy, args) -> int:
             execute_waves(inventory, deploy, dry=True, on_trace=trace)
         )
         print(WAVES_PREVIEW_HEADING)
-        print(report.tree())
+        print(report.tree(show_outcomes=show_outcomes, show_commands=False))
         if not confirm(WAVES_PROMPT):
             print("Aborted: no changes were executed.")
             return 0
@@ -363,9 +383,11 @@ async def waves_flow(inventory: list[dict], deploy, args) -> int:
         execute_waves(inventory, deploy, on_trace=trace)
     )
     print(WAVES_LOG_HEADING)
-    print(report.tree())
-    print("\n--> Results:")
-    print(format_results(report.merged()))
+    print(report.tree(show_outcomes=show_outcomes, show_commands=False))
+    results = report.results()
+    if results:
+        print("\n--> Results:")
+        print(results)
     return 0
 
 

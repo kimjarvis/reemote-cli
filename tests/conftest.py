@@ -14,9 +14,6 @@ from pathlib import Path
 
 import pytest
 
-# The directory holding the data deploy modules loaded by path.
-DATA_DIR = Path(__file__).resolve().parent / "data"
-
 # One inventory entry in the reemote format -- the same host the repository's
 # inventory.json targets.
 VALID_ENTRY = {
@@ -54,8 +51,3 @@ def valid_inventory(write_inventory):
     """A single-host inventory file in the reemote format."""
     return write_inventory([VALID_ENTRY])
 
-
-@pytest.fixture
-def example_deploy_path():
-    """Path to the data deploy module shaped like the reemote apt examples."""
-    return DATA_DIR / "deploy_example.py"

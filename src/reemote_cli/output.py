@@ -12,10 +12,12 @@ escapes:
 - detected changes: one row per operation with ``Change``, ``No Change`` and
   ``Skipped`` host counts;
 - apply run log: ``--> Starting operation: <name>`` followed by aligned
-  ``[host]`` outcome lines (and the ``$ command`` lines for changed hosts);
-- results summary: ``Operation | Hosts | Success | Error | No Change`` with a
-  ``Grand total`` row, plus a ``Skipped`` column only when something was
-  skipped;
+  ``[host]`` outcome lines (the ``$ command`` lines for changed hosts are
+  opt-in via ``show_commands=True``; the CLI's ``-vv`` trace renders the full
+  command stream instead);
+- results summary: reemote's ``format_results`` renders ``Operation | Hosts |
+  Success | No Change`` with a ``Grand total`` row, plus a ``Skipped`` column
+  only when something was skipped;
 - verbosity trace lines: ``[host] Loaded fact MODULE.FACT`` at ``-v``,
   ``[host] >>> command`` at ``-vv`` and the command's output lines at
   ``-vvv`` (cumulative, like pyinfra; a failed command always renders its
@@ -29,42 +31,19 @@ both render.
 """
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
-from reemote import command_shell
+from reemote import (  # noqa: F401 (format_results/format_table re-exported)
+    command_shell,
+    format_results,
+    format_table,
+)
 
 INDENT = "    "
 EMPTY = "-"
 _HOST_LIST_LIMIT = 48
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-
-
-def format_table(
-    headers: Sequence[str],
-    rows: Iterable[Sequence[str]],
-    *,
-    indent: str = INDENT,
-) -> str:
-    """Render ``rows`` as a plain fixed-width table under ``headers``.
-
-    Every column is padded to its widest cell plus four trailing spaces (the
-    pyinfra table spacing), and the last column's padding is stripped so lines
-    have no trailing whitespace. No colour or ANSI escapes are emitted.
-    """
-    all_rows = [list(headers)] + [list(row) for row in rows]
-    widths = [0] * len(headers)
-    for row in all_rows:
-        for index, cell in enumerate(row):
-            widths[index] = max(widths[index], len(cell))
-    widths = [width + 4 for width in widths]
-    lines = []
-    for row in all_rows:
-        line = "".join(
-            cell.ljust(widths[index]) for index, cell in enumerate(row)
-        )
-        lines.append(f"{indent}{line.rstrip()}")
-    return "\n".join(lines)
 
 
 def format_detected_changes(plans: Mapping[str, list[Any]]) -> str:
@@ -112,14 +91,16 @@ def format_detected_changes(plans: Mapping[str, list[Any]]) -> str:
     )
 
 
-def format_apply_log(report: Any) -> str:
+def format_apply_log(report: Any, *, show_commands: bool = False) -> str:
     """Render an ``ApplyReport`` as pyinfra-style operation/host log lines.
 
     Consecutive log entries with the same operation name are grouped under
     ``--> Starting operation: <name>``; each host line is padded so outcomes
-    align. Changed entries show ``Success (reason)`` followed by their
-    ``$ command`` lines, unchanged entries ``No changes (reason)``, and
-    guard-skipped entries ``Skipped (reason)``.
+    align. Changed entries show ``Success (reason)``, unchanged entries
+    ``No changes (reason)``, and guard-skipped entries ``Skipped (reason)``.
+    With ``show_commands=True`` each changed entry is followed by its indented
+    ``$ command`` lines; the default omits them (the CLI renders the full
+    command stream through the ``-vv`` trace instead).
     """
     blocks: list[tuple[str, list[Any]]] = []
     for entry in report.log:
@@ -138,7 +119,7 @@ def format_apply_log(report: Any) -> str:
             outcome = _outcome_label(entry)
             padding = " " * (width - len(entry.host))
             lines.append(f"{INDENT}[{entry.host}]{padding}{outcome}")
-            if entry.changed and not entry.skipped:
+            if show_commands and entry.changed and not entry.skipped:
                 for command in entry.commands:
                     shell = command_shell(
                         command,
@@ -152,71 +133,6 @@ def format_apply_log(report: Any) -> str:
                     )
                     lines.append(f"{INDENT * 2}$ {shell}")
     return "\n".join(lines)
-
-
-def format_results(report: Any) -> str:
-    """Render an ``ApplyReport`` as the pyinfra-style results summary table.
-
-    One row per operation name in first-appearance order with ``Hosts``,
-    ``Success``, ``Error`` and ``No Change`` counts, a ``Skipped`` column when
-    any entry was guard-skipped, and a ``Grand total`` row. Zero counts render
-    as ``-`` to match pyinfra.
-    """
-    groups: dict[str, dict[str, int]] = {}
-    for entry in report.log:
-        counts = groups.get(entry.name)
-        if counts is None:
-            counts = {
-                "hosts": 0,
-                "success": 0,
-                "error": 0,
-                "no_change": 0,
-                "skipped": 0,
-            }
-            groups[entry.name] = counts
-        counts["hosts"] += 1
-        if entry.skipped:
-            counts["skipped"] += 1
-        elif entry.changed:
-            counts["success"] += 1
-        else:
-            counts["no_change"] += 1
-
-    include_skipped = any(counts["skipped"] for counts in groups.values())
-    headers = ["Operation", "Hosts", "Success", "Error", "No Change"]
-    if include_skipped:
-        headers.append("Skipped")
-
-    totals = {
-        key: sum(counts[key] for counts in groups.values())
-        for key in ("hosts", "success", "error", "no_change", "skipped")
-    }
-
-    rows: list[list[str]] = []
-    for name, counts in groups.items():
-        row = [
-            name,
-            _count_cell(counts["hosts"]),
-            _count_cell(counts["success"]),
-            _count_cell(counts["error"]),
-            _count_cell(counts["no_change"]),
-        ]
-        if include_skipped:
-            row.append(_count_cell(counts["skipped"]))
-        rows.append(row)
-
-    total_row = [
-        "Grand total",
-        _count_cell(totals["hosts"]),
-        _count_cell(totals["success"]),
-        _count_cell(totals["error"]),
-        _count_cell(totals["no_change"]),
-    ]
-    if include_skipped:
-        total_row.append(_count_cell(totals["skipped"]))
-    rows.append(total_row)
-
-    return format_table(headers, rows)
 
 
 def format_trace(event: Any, verbosity: int) -> list[str]:
@@ -305,10 +221,6 @@ def _host_cell(hosts: list[str]) -> str:
     if shown:
         return f"{total} ({', '.join(shown)}, ...)"
     return f"{total} (...)"
-
-
-def _count_cell(value: int) -> str:
-    return str(value) if value else EMPTY
 
 
 def _outcome_label(entry: Any) -> str:
