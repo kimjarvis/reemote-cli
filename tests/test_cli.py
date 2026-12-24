@@ -940,6 +940,7 @@ def test_help_flag_shows_usage(capsys):
     assert "FACT_NAME" in out
     assert "OPERATION_NAME" in out
     assert "--dry" in out and "--yes" in out
+    assert "--format" in out
     assert "-v" in out and "--verbose" in out
     assert "-D" in out and "--define" in out
     # The dropped spellings are not offered.
@@ -990,3 +991,197 @@ def test_verbosity_count_is_repeatable_and_cumulative(flags, expected):
 )
 def test_verbosity_is_accepted_by_every_action(argv, expected):
     assert parse_args(argv).verbosity == expected
+
+
+# ---------------------------------------------------------------------------
+# --format {text,json}
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["wave", "inventory.json", "cargo.provision"],
+        ["wave", "inventory.json", "cargo.provision", "--dry"],
+        ["local", "inventory.json", "develop/hello.py", "hello", "--dry"],
+        ["fact", "inventory.json", "cargo.CargoPackages"],
+        ["operation", "inventory.json", "cargo.Packages", "--dry"],
+    ],
+)
+def test_format_defaults_to_text(argv):
+    assert parse_args(argv).format == "text"
+
+
+def test_format_text_is_accepted_for_dry_wave_and_local():
+    wave_args = parse_args(
+        [
+            "wave",
+            "inventory.json",
+            "cargo.provision",
+            "--dry",
+            "--format",
+            "text",
+        ]
+    )
+    assert wave_args.format == "text"
+    assert wave_args.dry is True
+
+    local_args = parse_args(
+        [
+            "local",
+            "--dry",
+            "--format",
+            "text",
+            "inventory.json",
+            "develop/hello.py",
+            "hello",
+        ]
+    )
+    assert local_args.format == "text"
+    assert local_args.dry is True
+
+
+def test_format_json_is_accepted_for_dry_wave_and_local():
+    wave_args = parse_args(
+        [
+            "wave",
+            "inventory.json",
+            "cargo.provision",
+            "--dry",
+            "--format",
+            "json",
+        ]
+    )
+    assert wave_args.format == "json"
+    assert wave_args.dry is True
+
+    attached_args = parse_args(
+        [
+            "wave",
+            "--dry",
+            "--format=json",
+            "inventory.json",
+            "cargo.provision",
+        ]
+    )
+    assert attached_args.format == "json"
+
+    local_args = parse_args(
+        [
+            "local",
+            "inventory.json",
+            "develop/hello.py",
+            "hello",
+            "--dry",
+            "--format",
+            "json",
+        ]
+    )
+    assert local_args.format == "json"
+    assert local_args.dry is True
+
+
+def test_format_json_is_accepted_with_dry_and_yes():
+    for action_argv in (
+        ["wave", "inventory.json", "cargo.provision"],
+        ["local", "inventory.json", "develop/hello.py", "hello"],
+    ):
+        args = parse_args(action_argv + ["--dry", "--yes", "--format", "json"])
+        assert args.format == "json"
+        assert args.dry is True
+        assert args.yes is True
+
+
+@pytest.mark.parametrize(
+    "argv,message",
+    [
+        (
+            [
+                "fact",
+                "inventory.json",
+                "cargo.CargoPackages",
+                "--format",
+                "json",
+            ],
+            "only supported by the 'wave' and 'local' actions",
+        ),
+        (
+            [
+                "operation",
+                "inventory.json",
+                "cargo.Packages",
+                "--dry",
+                "--format",
+                "json",
+            ],
+            "only supported by the 'wave' and 'local' actions",
+        ),
+        (
+            [
+                "wave",
+                "inventory.json",
+                "cargo.provision",
+                "--format",
+                "json",
+            ],
+            "--format json requires --dry",
+        ),
+        (
+            [
+                "local",
+                "inventory.json",
+                "develop/hello.py",
+                "hello",
+                "--format",
+                "json",
+            ],
+            "--format json requires --dry",
+        ),
+        (
+            [
+                "wave",
+                "inventory.json",
+                "cargo.provision",
+                "--yes",
+                "--format",
+                "json",
+            ],
+            "--format json is not supported with --yes without --dry",
+        ),
+        (
+            [
+                "local",
+                "inventory.json",
+                "develop/hello.py",
+                "hello",
+                "--yes",
+                "--format",
+                "json",
+            ],
+            "--format json is not supported with --yes without --dry",
+        ),
+    ],
+)
+def test_format_json_rejected_combinations_are_usage_errors(
+    capsys, argv, message
+):
+    with pytest.raises(SystemExit) as excinfo:
+        parse_args(argv)
+    assert excinfo.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_format_unknown_choice_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        parse_args(
+            [
+                "wave",
+                "inventory.json",
+                "cargo.provision",
+                "--dry",
+                "--format",
+                "yaml",
+            ]
+        )
+    assert excinfo.value.code == 2
+    assert "invalid choice: 'yaml'" in capsys.readouterr().err

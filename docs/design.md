@@ -114,8 +114,10 @@ One invocation of the CLI does this:
    plans, report, _hosts = await run(inventory, deploy)        # apply
 
    # wave/local: barrier-aware run_waves driver
-   report, _hosts = await run_waves(inventory, deploy, dry=True)  # --dry
-   report, _hosts = await run_waves(inventory, deploy)            # apply
+   report, _hosts = await run_waves(
+       inventory, deploy, dry=True, preview_barriers=True
+   )  # --dry
+   report, _hosts = await run_waves(inventory, deploy)  # apply
 
    # fact: gather one fact on every host, then close the connections
    hosts = [Host.from_inventory(entry) for entry in inventory]
@@ -164,7 +166,7 @@ Module responsibilities:
 
 | Module          | Responsibility |
 | --------------- | -------------- |
-| `cli.py`        | Defines the argument parser and validates the parsed arguments (the ACTION keyword, inventory, local file/local wave, fact, operation or wave name, and options, including the repeatable `-v`/`--verbose` count in `args.verbosity`). Parses repeatable `-D`/`--define` definitions, decoding wave/local list/tuple spellings and preserving raw occurrence items for facts and operations. For `fact` the third positional becomes `fact_name` and `--dry`/`--yes` are refused; for `operation` it becomes `operation_name` and `--dry`/`--yes` are accepted; for `wave` it becomes `wave_name` and `--dry`/`--yes` are accepted; for `local` the third and fourth positionals are stored in `deploy_file`/`deploy_function`, required with `LOCAL_FILE`/`LOCAL_WAVE` labels, and `--dry`/`--yes` are accepted. Exits with status 2 on a usage error. |
+| `cli.py`        | Defines the argument parser and validates the parsed arguments (the ACTION keyword, inventory, local file/local wave, fact, operation or wave name, and options, including the repeatable `-v`/`--verbose` count in `args.verbosity`). Parses repeatable `-D`/`--define` definitions, decoding wave/local list/tuple spellings and preserving raw occurrence items for facts and operations. For `fact` the third positional becomes `fact_name` and `--dry`/`--yes` are refused; for `operation` it becomes `operation_name` and `--dry`/`--yes` are accepted; for `wave` it becomes `wave_name` and `--dry`/`--yes` are accepted; for `local` the third and fourth positionals are stored in `deploy_file`/`deploy_function`, required with `LOCAL_FILE`/`LOCAL_WAVE` labels, and `--dry`/`--yes` are accepted. The `--format {text,json}` option (default `text`) is accepted only for `wave`/`local` together with `--dry`; any other combination is a usage error. Exits with status 2 on a usage error. |
 | `inventory.py`  | Reads the inventory file as UTF-8, parses it as JSON, and validates the document against the reemote inventory schema. Any failure raises `InventoryFileError` naming the path. |
 | `deploy.py`     | Low-level deploy callable validation shared by `wave` and `local` (ABC-based: a callable with exactly one positional parameter and, when annotated, a `Generator` return), also exposing the synchronous-call unwrapping helper `_hook_sync_targets`. Failures raise `DeployValidationError`, which the shared wave loader wraps as `WaveValidationError` after applying the stricter synchronous generator and `Host` / `Generator[StageItem, Any]` checks. |
 | `facts.py`      | Resolves `MODULE.FACT` to a class under `reemote.modules` (`resolve_fact`) and validates/coerces `-D` overrides against the fact's `process(host, ...)` signature (`validate_fact_parameters`), including list/tuple/sequence values from repeated keys, comma-separated values (with escapes) or JSON array literals. Unknown names, non-facts, unknown/missing parameters, wrong fixed-tuple lengths and unconvertible element/scalar values raise `FactValidationError` before any host is contacted. |
@@ -176,7 +178,7 @@ Module responsibilities:
 | `overrides.py`  | Shared `-D` value syntax helpers: comma splitting with `\,`/`\\` escapes, and syntax-driven decoding for wave/local values (JSON arrays to lists, parenthesized/bare tuples to tuples, unescaped commas to element lists; scalar spellings unchanged). |
 | `runner.py`     | The call sites of `reemote.run` (`execute`), `reemote.run_waves` (`execute_waves`) and `reemote.gather_fact` (`execute_fact`, which also closes every materialized host), kept in their own module so tests can stub them and run the CLI offline. Each accepts a keyword-only `on_trace` callback and, when given, wraps the driver call in `reemote.trace_events(on_trace)` so trace events reach it for that call only. |
 | `output.py`     | Plain-text renderers for the CLI output (`format_detected_changes`, `format_apply_log`) and the verbosity trace renderer `format_trace(event, verbosity)`, all without colour or ANSI escapes; the shared `format_table` and `format_results` renderers live in reemote. |
-| `main.py`       | Entry point `main()`: parse, load/resolve, execute, print. Owns the `try` block that converts typed errors into exit status 1, and always passes a `TracePrinter(args.verbosity)` as the runner's `on_trace` (at verbosity 0 it prints only failed-command traces) printing trace lines to stderr. |
+| `main.py`       | Entry point `main()`: parse, load/resolve, execute, print. Owns the `try` block that converts typed errors into exit status 1, and always passes a `TracePrinter(args.verbosity)` as the runner's `on_trace` (at verbosity 0 it prints only failed-command traces) printing trace lines to stderr. For `--format json`, stdout is redirected to stderr around deploy construction (`make_wave_deploy`/`make_local_wave_deploy`, covering local module `exec_module` and factory `print()`s) and around the dry `execute_waves` call (covering generator body `print()`s), and only `format_execution_plan(report)` is printed to stdout. |
 | `errors.py`     | `ReemoteCliError` base class with `InventoryFileError`, `DeployLoadError`, `DeployValidationError`, `FactValidationError`, `OperationValidationError` and `WaveValidationError`. |
 
 ## CLI parameters
@@ -195,8 +197,9 @@ CLI offers (privilege escalation flags, SSH overrides, `--limit`, `--data`,
 | `MODULE.OPERATION` | Operation name for the `operation` action (third positional). Resolved as an async generator function in `reemote.modules.MODULE` (for example `cargo.Packages` -> `reemote.modules.cargo.packages`, with a CamelCase-to-snake_case fallback). Malformed/unknown names, non-operation attributes and invalid parameters raise `OperationValidationError` (exit 1) before any host is contacted. |
 | `MODULE.WAVE` | Wave name for the `wave` action (third positional). Resolved as the callable `WAVE` in the `reemote.waves.MODULE` package (with a `reemote.waves.MODULE.WAVE` submodule fallback), for example `cargo.provision` -> `reemote.waves.cargo.provision`; the `roles` namespace resolves directly against `reemote.roles`, for example `roles.apache` -> `reemote.roles.apache.apache`. The resolved module receives the same checks as a `local` file (only the source differs): optional `__all__` must export the wave (and its variables class when declared), the factory is `def wave()` or `def wave(v: VarsSet[RoleVarsModel])` with a pydantic `BaseModel` subclass, the CLI resolves its variables via `resolve_vars(model, "MODULE.WAVE", inventory, overrides=...)` (defaults < inventory `roles["MODULE.WAVE"]` < `-D` overrides; a no-`VarsSet` wave rejects `-D`), calls (or awaits) the factory and strictly validates the returned deploy callable. Malformed/unknown names, non-factories, bad exports/signatures/annotations, invalid role variables, factory exceptions and non-deploy return values raise `WaveValidationError` (exit 1) before any host is contacted. |
 | `-y`, `--yes` | Execute operations immediately, without prompt or checking for changes -- pyinfra's behaviour (`wave`, `local` and `operation`; rejected as a usage error for `fact`). The plan/dry phase is skipped entirely and the apply run happens straight away. |
-| `--dry` | Don't execute operations on the target hosts -- pyinfra's behaviour (`wave`, `local` and `operation`; rejected as a usage error for `fact`). With the `operation` action the CLI runs the prepare phase only (`run(inventory, deploy, dry=True)`), prints the resulting plan and exits; with the `wave` and `local` actions it runs a partial preview (`run_waves(inventory, deploy, dry=True, preview_fact_barriers=True)`) that resolves read-only fact barriers and stops each host at the first barrier it cannot resolve without applying. No command that mutates a host is sent. |
-| `-v`, `--verbose` | Increase verbosity, repeatable and cumulative like pyinfra (`action="count"`, default 0 in `args.verbosity`; accepted by every action including `fact`). `-v` prints loaded fact lines (`[host] Loaded fact MODULE.FACT`) and, for `wave`/`local`, resolved barrier outcomes in the wave tree; `-vv` adds executed commands (`[host] >>> command`, shell commands, transfers and waits) and `-vvv` adds each stdout/stderr line. A failed command always prints its command line and output at any verbosity. Trace lines are plain text on stderr (stdout stays results/JSON); a silent `TracePrinter(0)` is installed when the count is 0 so failed commands are still shown. |
+| `--dry` | Don't execute operations on the target hosts -- pyinfra's behaviour (`wave`, `local` and `operation`; rejected as a usage error for `fact`). With the `operation` action the CLI runs the prepare phase only (`run(inventory, deploy, dry=True)`), prints the resulting plan and exits; with the `wave` and `local` actions it runs a best-effort full preview (`run_waves(inventory, deploy, dry=True, preview_barriers=True)`) that resolves fact barriers, derives checkpoints and resumes action and control barriers with stand-in values, marking assumptions `(assumed)`, lines after an assumed barrier `(estimated)`, unresolvable barriers `unknown until run` and post-assumption body failures as a per-host truncation line. No action or control runs and no command that mutates a host is sent. |
+| `--format {text,json}` | Output format, default `text` (the existing plain-text output). `json` is accepted only for `wave` and `local` together with `--dry`: stdout carries exactly one deterministic machine-readable execution-plan JSON document from `reemote.plan.format_execution_plan` (schema `reemote.plan/v1`, no heading), with module, factory and generator `print()` calls and `-v` traces redirected to stderr; it never prompts or applies, and exits 0 even when the preview is incomplete or not assumption-free. Any other combination (`fact`/`operation`, `--yes` without `--dry`, or no `--dry`) is a usage error (exit 2). |
+| `-v`, `--verbose` | Increase verbosity, repeatable and cumulative like pyinfra (`action="count"`, default 0 in `args.verbosity`; accepted by every action including `fact`). `-v` prints loaded fact lines (`[host] Loaded fact MODULE.FACT`) and, for `wave`/`local`, resolved and assumed barrier outcomes in the wave tree; `-vv` adds executed commands (`[host] >>> command`, shell commands, transfers and waits) and `-vvv` adds each stdout/stderr line. A failed command always prints its command line and output at any verbosity. Trace lines are plain text on stderr (stdout stays results/JSON); a silent `TracePrinter(0)` is installed when the count is 0 so failed commands are still shown. |
 | `-D KEY=VALUE`, `--define KEY=VALUE` | Set a call-site role variable override (`resolve_vars(..., overrides=...)`) for `wave`/`local`, or a keyword parameter of a `fact`'s `process(host, ...)` or an `operation` function. Repeatable; each value is split on the first `=` only, a repeated key is last-wins for wave/local and scalar parameters, and `KEY=` means the empty string. A missing `=` or an empty key is a usage error (exit 2). Wave/local scalar values stay raw strings and list/tuple spellings decode to Python lists/tuples before they are passed directly to `resolve_vars` for the wave's role-variable model, with pydantic errors formatted without echoing input values; a wave without `VarsSet` (reusable or local) rejects any `-D` overrides; fact/operation values (scalar and list/tuple) are coerced/validated against the parameter's annotation before any host is contacted (operation sequences build tuples for hashable `OperationRequest` kwargs). |
 
 `-h` / `--help` and `--version` are standard plumbing, not parameters.
@@ -335,14 +338,16 @@ The three CLI modes map onto the default `run` driver like this:
 
 With the `wave` and `local` actions the same modes map onto `run_waves`,
 printing the wave report tree (`report.tree()`, which renders planned lines in
-a dry preview, applied log lines with commands in an apply run, and barrier
-labels, with resolved outcomes only at `-v`):
+a dry preview, applied log lines in an apply run, and barrier labels, with
+resolved and assumed barrier outcomes only at `-v` and the preview markers
+always shown):
 
 | Mode | Calls | Output |
 | ---- | ----- | ------ |
-| `--dry` | `run_waves(inventory, deploy, dry=True, preview_fact_barriers=True)` once | `--> Preview (wave driver, --dry: resolves fact barriers; stops at the first barrier it cannot resolve):` plus the wave tree |
+| `--dry` | `run_waves(inventory, deploy, dry=True, preview_barriers=True)` once | `--> Preview (wave driver, --dry: best-effort full preview; facts resolved, barriers assumed or marked unknown):` plus the wave tree |
+| `--dry --format json` | `run_waves(inventory, deploy, dry=True, preview_barriers=True)` once, with stdout redirected to stderr | one machine-readable execution-plan JSON document (`reemote.plan.format_execution_plan`) on stdout, with no heading; user prints and traces go to stderr |
 | `--yes` | `run_waves(inventory, deploy)` once | `--> Skipping change detection`, `--> Wave tree (apply phase):`, then `--> Results:` from `report.results()` (empty and omitted when nothing was applied) |
-| default | `run_waves(..., dry=True, preview_fact_barriers=True)`, prompt, then `run_waves(inventory, deploy)` on confirmation | partial-preview wave tree, labelled `--> Detected changes (partial preview: resolves fact barriers; stops at the first barrier it cannot resolve):`, a prompt that also says the preview is partial, then the apply wave tree and results summary |
+| default | `run_waves(..., dry=True, preview_barriers=True)`, prompt, then `run_waves(inventory, deploy)` on confirmation | best-effort preview wave tree, labelled `--> Detected changes (best-effort preview; lines after an assumed barrier are estimated):`, the prompt `Best-effort preview displayed above (assumed barriers are marked; the apply pass starts from wave 0 and may differ), skip this step with -y`, then the unmarked apply wave tree and results summary |
 
 All output is plain text with no colour or ANSI escapes, rendered by
 `reemote_cli.output` and reemote's report renderers; the inventory path and
@@ -352,18 +357,31 @@ hosts are not echoed as a banner
 are dropped from the end (sorted order) and replaced by a trailing `...`, so
 the cell fits within 48 characters without cutting a host name mid-word.
 
-The wave driver has no plan/apply split: its `dry=True` call resolves
-read-only fact barriers during the preview (`preview_fact_barriers=True` is
-passed when `dry=True`), so planning continues with values the facts return,
-and each host stops at the first barrier it cannot resolve without applying
-(an action, checkpoint or control barrier), recorded as `unknown until run`.
-Facts still read pre-apply state, so the preview is therefore partial, not a
-guarantee of the apply run's changes, and the CLI labels it as such. The
+The wave driver has no plan/apply split: its `dry=True` call is a best-effort
+full preview (`preview_barriers=True` is passed when `dry=True`). Fact
+barriers are resolved so planning continues with the values they return,
+checkpoints derive their notified hosts from planned records, and action and
+control barriers resume with stand-in values (marked `assumed`, with lines
+after an assumed barrier marked `estimated`); a barrier whose stand-in cannot
+be derived stays `unknown until run`, and a host whose body fails after an
+assumption is truncated with the reason recorded. No action or control runs
+and no mutating command is sent. Facts still read pre-apply state, so the
+preview is advisory, not a guarantee of the apply run's changes (the apply
+pass starts from wave 0 and may differ), and the CLI labels it as such. The
 explicit `wave` and `local` actions use this driver rather than change
 detection because the drivers differ in return contract, barrier handling and
 preview semantics; a barrier-yielding role handed to the default `run` driver
 fails with `DeployRequestError` pointing at `run_waves`, while a plain
 barrier-free deploy still works with `run`.
+
+With `--format json`, stdout is reserved for the single execution-plan
+document: deploy construction in `async_main` (`make_wave_deploy` and
+`make_local_wave_deploy`, covering local module `exec_module` and factory
+`print()`s) and the dry `execute_waves` call in `waves_flow` (covering
+generator body `print()`s) run under `contextlib.redirect_stdout(sys.stderr)`,
+and `-v` trace output already goes to stderr. The CLI prints only
+`format_execution_plan(report)` and exits 0 even when `preview.complete` or
+`preview.assumption_free` is false; `--format text` output is unchanged.
 
 The `wave` action resolves a reusable wave: before execution,
 `make_wave_deploy` resolves the named module and factory, validates the same
@@ -418,7 +436,7 @@ keyword for each driver call, so the sink is installed only for the duration
 of that call and restored afterwards (including on error). The printer is
 always passed -- at verbosity 0 it prints only failed-command traces -- and
 elevated commands are traced credential-free with internal askpass setup
-shells suppressed. In the `wave`/`local` tree, `-v` shows resolved barrier outcomes; below that the CLI passes `show_outcomes=False`, rendering just the label (unresolved barriers still show `unknown until run`). The apply log and wave tree omit generated `$ command` lines (`format_apply_log` defaults to `show_commands=False`, and the CLI passes `show_commands=False` to `report.tree()`); the full command stream is rendered only by the `-vv` trace, with failed commands always shown at any verbosity.
+shells suppressed. In the `wave`/`local` tree, `-v` shows resolved and assumed barrier outcomes (fact values, `assumed exit <code> (not run)`, `assumed <repr> (not run)` and `would notify <n> host(s) (assumed)`); below that the CLI passes `show_outcomes=False`, rendering just the label, while the preview markers `(assumed)`, `(estimated)`, `unknown until run` and the truncation line are always shown. The apply log and wave tree omit generated `$ command` lines (`format_apply_log` defaults to `show_commands=False`, and the CLI passes `show_commands=False` to `report.tree()`); the full command stream is rendered only by the `-vv` trace, with failed commands always shown at any verbosity.
 
 The default mode reproduces pyinfra's interactive flow: without `--yes` the
 detected changes are shown and the message line is printed above a
@@ -443,14 +461,14 @@ handled errors, and the exit statuses:
 
 | Situation | Error | Exit |
 | --------- | ----- | ---- |
-| Usage error (missing/ambiguous arguments, malformed `-D`/`--define`) | argparse message | 2 |
+| Usage error (missing/ambiguous arguments, malformed `-D`/`--define`, rejected `--format json` combinations: on `fact`/`operation`, with `--yes` without `--dry`, or without `--dry`) | argparse message | 2 |
 | Inventory missing, not UTF-8, not JSON, not the reemote schema | `InventoryFileError` | 1 |
 | Local wave file missing, unreadable, invalid Python (including non-UTF-8 bytes), or module-level code raises | `DeployLoadError` | 1 |
 | Deploy callable not callable or wrong signature in the low-level `deploy.py` validator (the shared wave loader wraps failures as `WaveValidationError` for `wave`/`local`) | `DeployValidationError` | 1 |
 | Malformed/unknown fact name, non-fact class, unknown or missing fact parameter, or unconvertible fact parameter value | `FactValidationError` | 1 |
 | Malformed/unknown operation name, non-operation attribute, unknown or missing operation parameter, or unconvertible operation parameter value | `OperationValidationError` | 1 |
 | Malformed/unknown wave name, non-callable or badly annotated wave factory, invalid or incomplete `__all__` when present, wrong wave or nested deploy signature, unknown `-D` keys, `-D` overrides on a wave without `VarsSet`, invalid/missing variables (including on an empty inventory), factory exception, or a returned callable that fails the strict `Host` / `Generator[StageItem, Any]` check (a third generator output type is allowed; the same checks apply to `wave` and `local`, only the wave source differs) | `WaveValidationError` | 1 |
-| Execution failure (unreachable host, failed command, privilege error, operation error, deploy body breaking the yield contract) | reemote's typed errors (`HostConnectionError`, `CommandError`, `PrivilegeError`, `OperationError`, `DeployRequestError`, `DeterminismError`, `InventoryError`) | 1 |
+| Execution failure (unreachable host, failed command, privilege error, no privilege escalation tool available, operation error, deploy body breaking the yield contract) | reemote's typed errors (`HostConnectionError`, `CommandError`, `PrivilegeError`, `PrivilegeUnavailableError`, `OperationError`, `DeployRequestError`, `DeterminismError`, `InventoryError`) | 1 |
 | Wave-path or role failure (role recursion, action called inside a deploy, barrier action timeout, bad role variable) | `RoleRecursionError`, `ActionInDeployError`, `ConnectionTimeoutError`, `RoleVarsError` | 1 |
 | Role body hard error (e.g. a failed probe raising `ValueError`/`TypeError`) or pydantic `ValidationError` from `resolve_vars` during driver execution | plain `ValueError`/`TypeError`, caught only at the driver boundary in `_call_driver` and flattened to one-line errors (exception type when empty); CLI-side bugs of those types still traceback | 1 |
 | Interruption | `KeyboardInterrupt` | 1 |
@@ -539,8 +557,15 @@ and blank lines), the runner installing and restoring reemote's
 outer sink untouched when `on_trace` is `None`), the `TracePrinter` being
 passed to every driver at every verbosity and its trace output appearing on
 stderr at the right levels for `wave`, `fact` and `operation`
-(with end-to-end failed-command visibility and clean JSON stdout), and the
-traceback-preserving behaviour for CLI-side bugs.
+(with end-to-end failed-command visibility and clean JSON stdout),
+`--format {text,json}` parsing and usage validation (default `text`;
+`json` accepted only for `wave`/`local` with `--dry`; `parser.error` exit 2
+for every rejected combination), and the JSON flow (one parseable
+execution-plan document on stdout with no heading, exit 0 with
+unknown/truncated records, `--format text` matching the existing output,
+trace on stderr, and stdout purity with `print()` noise in module, factory
+and generator bodies), and the traceback-preserving behaviour for CLI-side
+bugs.
 
 A real run against the repository's `inventory.json` with a deploy from the
 reemote examples, e.g.:
@@ -549,6 +574,7 @@ reemote examples, e.g.:
 uv run reemote operation inventory.json cargo.Packages -D packages=ripgrep --dry
 uv run reemote wave inventory.json cargo.provision -D present=True --dry
 uv run reemote wave inventory.json roles.apache -D listen_port=8080 --dry
+uv run reemote wave inventory.json roles.apache -D listen_port=8080 --dry --format json > plan.json
 uv run reemote local inventory.json /home/kim/reemote-examples/develop/hello.py hello -D present=True --dry
 uv run reemote local inventory.json /home/kim/reemote-examples/develop/hello1.py hello --dry
 ```

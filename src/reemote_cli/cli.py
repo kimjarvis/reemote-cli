@@ -31,11 +31,19 @@ is modelled on pyinfra but supports far fewer parameters):
 - ``-y`` / ``--yes`` -- execute immediately, without prompt or change check
   (the ``wave``, ``local`` and ``operation`` actions).
 - ``--dry`` -- stop after the prepare phase or preview; send no mutating
-  command (the ``wave``, ``local`` and ``operation`` actions; the
-  ``operation`` action uses the two-phase ``run`` flow).
+  command (the ``wave``, ``local`` and ``operation`` actions). The
+  ``operation`` action uses the two-phase ``run`` flow (prepare only); the
+  ``wave`` and ``local`` actions run a best-effort full preview through
+  ``run_waves`` -- facts resolved, barriers assumed or marked unknown, and
+  lines after an assumed barrier marked estimated.
+- ``--format {text,json}`` -- output format, default ``text`` (the existing
+  output). ``json`` is accepted only for ``wave`` and ``local`` together with
+  ``--dry``: stdout carries exactly one machine-readable execution-plan JSON
+  document (``reemote.plan``), with user ``print()`` calls and ``-v`` traces
+  redirected to stderr. Any other combination is a usage error (exit 2).
 - ``-v`` / ``--verbose`` -- increase verbosity, repeatable and cumulative
-  like pyinfra: ``-v`` prints loaded facts (and resolved barrier outcomes
-  in the ``wave``/``local`` tree), ``-vv`` adds the commands
+  like pyinfra: ``-v`` prints loaded facts (and resolved and assumed barrier
+  outcomes in the ``wave``/``local`` tree), ``-vv`` adds the commands
   executed (shell commands, transfers and waits) and ``-vvv`` adds their
   output. Trace lines go to stderr so stdout keeps the structured result;
   a failed command always prints its command line and output, even at
@@ -83,9 +91,12 @@ examples:
   reemote wave inventory.json roles.apache -D listen_port=8080
   reemote wave inventory.json roles.apache -D listen_port=8080 --dry
 
-  # Partial preview (resolves fact barriers) of a reusable wave
+  # Best-effort preview (facts resolved, barriers assumed or marked unknown)
   reemote wave inventory.json cargo.provision --dry
-  reemote wave inventory.json roles.apache --dry
+  reemote wave inventory.json roles.apache -v --dry
+
+  # Write the dry preview as a machine-readable plan (stdout is one JSON document)
+  reemote wave inventory.json roles.apache --dry --format json > plan.json
 
   # Set a call-site role variable override (repeatable; a repeated key is last-wins)
   reemote wave inventory.json roles.apache -D listen_port=8080
@@ -243,7 +254,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "don't execute operations on the target hosts (wave, local and "
-            "operation; rejected by fact)"
+            "operation; rejected by fact); for wave/local a best-effort full "
+            "preview resolves facts and assumes or marks unknown each barrier"
+        ),
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help=(
+            "output format for a dry wave/local preview: 'text' (default) "
+            "renders the preview tree, while 'json' prints one machine-readable "
+            "execution-plan document on stdout (only for wave/local with --dry; "
+            "user prints and traces go to stderr)"
         ),
     )
     parser.add_argument(
@@ -253,7 +276,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="count",
         default=0,
         help=(
-            "print meta info (-v facts, resolved wave barrier outcomes), commands (-vv shell, transfers and "
+            "print meta info (-v facts, resolved and assumed wave barrier outcomes), commands (-vv shell, transfers and "
             "waits) and command output (-vvv) on stderr; repeatable and "
             "cumulative, and failed command output is always shown"
         ),
@@ -335,7 +358,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     and fourth positionals are exposed as ``args.deploy_file`` (the local
     Python file) and ``args.deploy_function`` (the wave name), and missing
     values are reported as ``LOCAL_FILE``/``LOCAL_WAVE``. ``-v``/``--verbose``
-    counts into ``args.verbosity`` (0 when omitted).
+    counts into ``args.verbosity`` (0 when omitted). ``--format json`` is
+    accepted only for ``wave`` and ``local`` together with ``--dry``; any
+    other action or a missing ``--dry`` (including with ``--yes``) is a usage
+    error (exit 2).
     """
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -381,4 +407,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.fact_name = None
         args.operation_name = None
         args.wave_name = None
+    if args.format == "json":
+        if args.action not in ("wave", "local"):
+            parser.error(
+                "--format json is only supported by the 'wave' and 'local' actions"
+            )
+        if args.yes and not args.dry:
+            parser.error("--format json is not supported with --yes without --dry")
+        if not args.dry:
+            parser.error("--format json requires --dry")
     return args

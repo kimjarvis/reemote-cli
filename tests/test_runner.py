@@ -124,11 +124,9 @@ def test_execute_waves_installs_trace_sink_during_the_driver_call(monkeypatch):
     calls = []
 
     async def fake_run_waves(
-        inventory, deploy, *, dry=False, preview_fact_barriers=False
+        inventory, deploy, *, dry=False, preview_barriers=False
     ):
-        calls.append(
-            {"dry": dry, "preview_fact_barriers": preview_fact_barriers}
-        )
+        calls.append({"dry": dry, "preview_barriers": preview_barriers})
         _emit()
         return "report", []
 
@@ -140,10 +138,26 @@ def test_execute_waves_installs_trace_sink_during_the_driver_call(monkeypatch):
         )
     )
     assert result == ("report", [])
-    assert calls == [{"dry": True, "preview_fact_barriers": True}]
+    assert calls == [{"dry": True, "preview_barriers": True}]
     assert len(events) == 2
     _emit()
     assert len(events) == 2
+
+
+def test_execute_waves_forwards_preview_barriers_equal_to_dry(monkeypatch):
+    calls = []
+
+    async def fake_run_waves(
+        inventory, deploy, *, dry=False, preview_barriers=False
+    ):
+        calls.append((dry, preview_barriers))
+        return "report", []
+
+    monkeypatch.setattr(runner, "run_waves", fake_run_waves)
+
+    asyncio.run(runner.execute_waves([VALID_ENTRY], _noop_deploy, dry=True))
+    asyncio.run(runner.execute_waves([VALID_ENTRY], _noop_deploy, dry=False))
+    assert calls == [(True, True), (False, False)]
 
 
 def test_execute_fact_installs_trace_sink_and_closes_hosts(monkeypatch):

@@ -48,6 +48,10 @@ reemote [OPTIONS] operation INVENTORY MODULE.OPERATION
   commands (shell commands, transfers and waits) and `-vvv` adds their output;
   trace lines go to stderr and a failed command is always shown (accepted by
   every action, including `fact`).
+- `--format {text,json}` -- output format, default `text`. `json` is accepted
+  only for `wave` and `local` with `--dry` and prints one machine-readable
+  execution-plan JSON document on stdout; module, factory and generator
+  `print()` calls and traces go to stderr.
 
 Display the help and the program version with:
 
@@ -502,13 +506,50 @@ With the `operation` action the CLI runs only the prepare phase
 with status 0. No command that mutates a host is sent; note that planning may
 still gather facts over SSH when an operation's input reads one.
 
-With the `wave` and `local` actions this is a partial preview
-(`run_waves(inventory, deploy, dry=True, preview_fact_barriers=True)`):
-read-only fact barriers are resolved over SSH so planning continues with the
-values they return, and each host stops at the first barrier it cannot
-resolve without applying (an action, checkpoint or control barrier), which is
-recorded as `unknown until run`. No command that mutates a host is sent.
-The preview runs on the deploy built from the named reusable or local wave.
+With the `wave` and `local` actions this is a best-effort full preview
+(`run_waves(inventory, deploy, dry=True, preview_barriers=True)`): fact
+barriers are resolved over SSH so planning continues with the values they
+return, checkpoints are derived, and action and control barriers are resumed
+with stand-in values so planning continues past them. Each assumption is
+marked `(assumed)`, every line after an assumed barrier on that host is
+marked `(estimated)`, a barrier whose stand-in cannot be derived is recorded
+as `unknown until run`, and a host whose body fails after an assumption is
+truncated with a `preview stopped after assumed barrier: <reason>` line. No
+action or control runs and no command that mutates a host is sent. The
+preview runs on the deploy built from the named reusable or local wave.
+
+### `--format {text,json}`
+
+Output format, default `text` (the existing plain-text output):
+
+```
+reemote wave inventory.json roles.apache --dry --format json > plan.json
+```
+
+With `json`, stdout carries exactly one machine-readable execution-plan JSON
+document (schema `reemote.plan/v1`) and nothing else: no heading, no
+trailing prose. It is accepted only for the `wave` and `local` actions
+together with `--dry`, because it is a one-shot planning output that never
+prompts and never applies; `--format json` on `fact` or `operation`, with
+`--yes` without `--dry`, or in an interactive run (no `--dry`) is a usage
+error (exit 2). The document is the deterministic rendering
+(`reemote.plan.format_execution_plan`) of the dry wave report:
+
+- `phase` is `"preview"` and `preview` reports `complete`,
+  `assumption_free`, `assumed_barriers`, `unknown_barriers`,
+  `truncated_hosts` and the `barriers` mode (`"assumed"` for a full
+  preview);
+- `hosts` lists the hosts in first-appearance order and `records` lists the
+  step, barrier and truncated records in report order;
+- user `print()` calls in module, factory and generator bodies, `-v` trace
+  lines and diagnostics go to **stderr**, so stdout keeps only the JSON
+  document and can be piped straight into a JSON consumer;
+- it exits 0 even when `preview.complete` or `preview.assumption_free` is
+  false (unknown barriers, truncations and assumed barriers are report data,
+  not failures).
+
+`--format text` (the default) is unchanged, including its heading and wave
+tree.
 
 ### `-v` / `--verbose` (repeatable)
 
@@ -543,7 +584,7 @@ and fact lines appear only when a fact finishes loading successfully. With no
 verbosity flag a silent `TracePrinter(0)` is still installed, so failed
 commands are reported in the trace; it prints nothing else.
 
-For `wave` and `local`, `-v` also shows each resolved barrier outcome (fact value, action result, checkpoint count) in the wave tree; below `-v` a resolved barrier shows just `    barrier: label`, while an unresolvable preview barrier still shows `unknown until run`.
+For `wave` and `local`, `-v` also shows each resolved and assumed barrier outcome in the wave tree: a resolved fact value, an assumed action's `assumed exit <code> (not run)`, an assumed control's `assumed <repr> (not run)`, and an assumed checkpoint's `would notify <n> host(s) (assumed)`. Below `-v` a resolved or assumed barrier shows just `    barrier: label` with its `(assumed)`/`(estimated)` markers; the preview markers `(assumed)`, `(estimated)`, `unknown until run` and the truncation line are always shown.
 
 The apply log and wave tree omit generated `$ command` lines; raw commands appear only in the `-vv` trace (with failed commands always shown at any verbosity).
 
@@ -560,10 +601,13 @@ directly from `reemote.roles` for the `roles` namespace, e.g. `roles.apache`)
 through reemote's barrier-aware `reemote.run_waves` driver. The wave driver
 has no separate plan and apply phases -- each request is planned and applied
 in the same step and barrier results are delivered back to each host's
-generator -- so its `--dry` run is a partial preview that resolves read-only
-fact barriers and stops at the first barrier it cannot resolve without
-applying, not a complete plan. A barrier-yielding role handed to the default
-`run` driver fails with `DeployRequestError` telling you to use `run_waves`.
+generator -- so its `--dry` run is a best-effort full preview: fact barriers
+are resolved, checkpoints derived, and action and control barriers resumed
+with stand-in values marked assumed, with estimated lines, `unknown until
+run` barriers and per-host truncation as described under `--dry`. It is
+advisory, not a guarantee of the apply pass. A barrier-yielding role handed
+to the default `run` driver fails with `DeployRequestError` telling you to
+use `run_waves`.
 
 ```
 reemote wave inventory.json cargo.provision -D present=True
@@ -583,10 +627,10 @@ variables per inventory host from model defaults, the host's
 factory builds the per-host deploy (an `async` factory such as
 `roles.datadog` is awaited); a factory declared with no parameters takes no
 variables and rejects `-D` overrides. The returned deploy is validated and run
-through `run_waves`: `--dry` is a partial preview that resolves fact barriers
-and stops at the first barrier it cannot resolve without applying, `--yes`
-applies without prompting, and the default flow previews, prompts and applies
-on confirmation. Resolution, `__all__`/signature checks, role-variable
+through `run_waves`: `--dry` is a best-effort full preview (facts resolved,
+barriers assumed or marked unknown, lines after an assumed barrier marked
+estimated), `--yes` applies without prompting, and the default flow previews,
+prompts and applies on confirmation. Resolution, `__all__`/signature checks, role-variable
 validation, the factory call and deploy validation failures raise
 `WaveValidationError` and are printed as one-line `ERROR: ...` messages with
 exit status 1 before any host is contacted.
@@ -696,8 +740,11 @@ reemote local inventory.json develop/hello1.py hello
 reemote wave inventory.json roles.apache -D listen_port=8080
 reemote wave inventory.json roles.apache -D listen_port=8080 --dry
 
-# Partial preview (resolves fact barriers) of a reusable wave
+# Best-effort preview (facts resolved, barriers assumed or marked unknown) of a reusable wave
 reemote wave inventory.json cargo.provision --dry
+
+# Write the dry preview as a machine-readable plan (stdout is one JSON document)
+reemote wave inventory.json roles.apache --dry --format json > plan.json
 
 # Pass call-site role variable overrides (repeatable; last-wins)
 reemote wave inventory.json roles.apache -D listen_port=8080
@@ -752,9 +799,10 @@ silently.
 | ---- | ------ |
 | `fact` | `--> Fact data for: MODULE.FACT(...)` and one JSON object mapping each host in inventory order to its result |
 | `--dry` (including `operation`) | `--> Detected changes:` followed by a plain-text table with columns `Operation`, `Change`, `No Change` and `Skipped` (one row per operation, each cell `-` or `N (host1, host2, ...)`; a long host list keeps whole host names and ends in `...` so the cell fits within 48 characters), then pyinfra's explanatory note |
-| `wave --dry` / `local --dry` | `--> Preview (wave driver, --dry: resolves fact barriers; stops at the first barrier it cannot resolve):` and the wave tree, with unresolvable barriers shown as `unknown until run` and resolved barriers showing their outcomes only with `-v` (otherwise just the label) |
+| `wave --dry` / `local --dry` | `--> Preview (wave driver, --dry: best-effort full preview; facts resolved, barriers assumed or marked unknown):` and the wave tree, with assumed barriers shown as `(assumed)`, lines after an assumed barrier as `(estimated)`, unresolvable barriers as `unknown until run`, truncations as `    preview stopped after assumed barrier: <reason>`, and resolved and assumed barrier outcomes shown only with `-v` (otherwise just the label with its markers) |
+| `wave --dry --format json` / `local --dry --format json` | one machine-readable execution-plan JSON document on stdout (schema `reemote.plan/v1`, deterministic, no heading); module, factory and generator `print()` calls and `-v` traces go to stderr |
 | default (no `--yes`) | the detected-changes table and note, then the message `Detected changes displayed above, skip this step with -y` and the prompt `Execute? [y/n] (n):`; the default is no, so empty input, `n`, EOF or an interrupt declines; a declined prompt prints `Aborted: no changes were executed.` and exits 0 |
-| default with `wave` / `local` | the partial wave preview under `--> Detected changes (partial preview: resolves fact barriers; stops at the first barrier it cannot resolve):`, then the message `Partial preview displayed above (resolves fact barriers; stops at the first barrier it cannot resolve), skip this step with -y` and the prompt `Execute? [y/n] (n):` (default no) |
+| default with `wave` / `local` | the best-effort wave preview under `--> Detected changes (best-effort preview; lines after an assumed barrier are estimated):`, then the message `Best-effort preview displayed above (assumed barriers are marked; the apply pass starts from wave 0 and may differ), skip this step with -y` and the prompt `Execute? [y/n] (n):` (default no); accepting runs the apply pass from wave 0, whose tree is unmarked and may differ from the preview |
 | `--yes` | `--> Skipping change detection`, then the apply log, and `--> Results:` |
 | `--yes` or confirmed default | the apply log (`--> Starting operation: <name>` followed by aligned `[host]` lines labelled `Success`, `No changes` or `Skipped`, with the reason when known; generated `$ command` lines are not shown), then `--> Results:` and the summary table |
 | `--yes` or confirmed default with `wave` / `local` | `--> Wave tree (apply phase):` and the wave tree, then `--> Results:` and the summary table from the merged wave report |
@@ -771,6 +819,6 @@ and an empty report (no applied entries) omits the `--> Results:` heading and ta
 
 | Code | Meaning |
 | ---- | ------- |
-| 0 | The run completed, or was declined at the confirmation prompt, or `--dry` finished. |
-| 1 | A reported failure: inventory loading/validation, wave resolution and local wave file loading/validation (missing/non-UTF-8/syntax errors as `DeployLoadError`; AST/invalid `__all__`/wave/deploy signature, role-variable and strict deploy validation errors as `WaveValidationError`, shared by `wave` and `local`), role-variable validation (pydantic inputs redacted for `wave`/`local`), factory call or deploy validation (`WaveValidationError`), fact/operation resolution or parameter validation (`FactValidationError`, `OperationValidationError`), an execution error (unreachable host, failed command, privilege error, operation error, deploy contract violation, role recursion, action inside a deploy, connection timeout, bad role variable, or a failed fact command), a role body's own `ValueError`/`TypeError` or a pydantic `ValidationError` from `resolve_vars` (at the driver boundary only, so a `ValueError`/`TypeError` bug in CLI code still shows its traceback; for `wave`/`local` it is wrapped as `WaveValidationError`), or an interrupt. The reason is printed as one `ERROR: ...` line on stderr. |
-| 2 | Usage error: missing arguments, an extra positional for `fact`/`operation`/`wave`/`local`, `--yes`/`--dry` with `fact`, an unknown `ACTION`, or a malformed `-D`/`--define` value (argparse prints a usage message). |
+| 0 | The run completed, or was declined at the confirmation prompt, or `--dry` finished (including a best-effort preview containing assumed, estimated, unknown or truncated lines, which are report data, not failures); `--format json` likewise exits 0 when the plan's preview is incomplete or not assumption-free. |
+| 1 | A reported failure: inventory loading/validation, wave resolution and local wave file loading/validation (missing/non-UTF-8/syntax errors as `DeployLoadError`; AST/invalid `__all__`/wave/deploy signature, role-variable and strict deploy validation errors as `WaveValidationError`, shared by `wave` and `local`), role-variable validation (pydantic inputs redacted for `wave`/`local`), factory call or deploy validation (`WaveValidationError`), fact/operation resolution or parameter validation (`FactValidationError`, `OperationValidationError`), an execution error (unreachable host, failed command, privilege error or unavailable privilege escalation tool, operation error, deploy contract violation, role recursion, action inside a deploy, connection timeout, bad role variable, or a failed fact command), a role body's own `ValueError`/`TypeError` or a pydantic `ValidationError` from `resolve_vars` (at the driver boundary only, so a `ValueError`/`TypeError` bug in CLI code still shows its traceback; for `wave`/`local` it is wrapped as `WaveValidationError`), or an interrupt. The reason is printed as one `ERROR: ...` line on stderr. |
+| 2 | Usage error: missing arguments, an extra positional for `fact`/`operation`/`wave`/`local`, `--yes`/`--dry` with `fact`, `--format json` outside `wave`/`local` with `--dry` (on `fact`/`operation`, with `--yes` without `--dry`, or without `--dry`), an unknown `ACTION`, or a malformed `-D`/`--define` value (argparse prints a usage message). |

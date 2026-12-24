@@ -23,17 +23,31 @@ from pydantic import BaseModel, ConfigDict
 
 from reemote import (
     ActionInDeployError,
+    ActionRequest,
+    ApplyReport,
+    CheckpointRequest,
     CommandError,
     CommandTrace,
     ConnectionTimeoutError,
     FactTrace,
+    LogEntry,
+    OperationRequest,
+    PlannedOperation,
+    PrivilegeUnavailableError,
+    Result,
     RoleRecursionError,
     RoleVarsError,
+    Shell,
+    StageRecord,
     VarsSet,
+    WaveReport,
+    execution_plan,
+    format_execution_plan,
     format_results,
 )
 
 from reemote_cli import main as main_module
+from reemote_cli import runner as runner_module
 from reemote_cli.main import confirm, main
 
 from .conftest import VALID_ENTRY
@@ -272,6 +286,7 @@ def test_execution_error_reports_and_exits_one(
         RoleRecursionError("host ubuntu26: role composition recursed"),
         ActionInDeployError("action called inside a deploy"),
         ConnectionTimeoutError([("ubuntu26", 30.0, None)]),
+        PrivilegeUnavailableError("ubuntu26", ["sudo", "su"]),
         RoleVarsError("'listen_prot' is not a variable of role 'apache'"),
         ValueError("apache -v output was not a version banner"),
         TypeError("unexpected role argument"),
@@ -295,6 +310,27 @@ def test_driver_errors_report_and_exit_one(
     assert exit_code == 1
     err = capsys.readouterr().err
     assert "ERROR:" in err and str(error) in err
+
+
+def test_privilege_unavailable_error_reports_and_exits_one(
+    valid_inventory, monkeypatch, capsys
+):
+    # No escalation tool on a host is a typed reemote error: exit status 1
+    # with the standard ERROR line, never a traceback.
+    error = PrivilegeUnavailableError("ubuntu26", ["sudo", "su"])
+    stub = StubWavesDriver(error=error)
+    monkeypatch.setattr(main_module, "execute_waves", stub)
+    exit_code = main(
+        ["wave", str(valid_inventory), "cargo.provision", "--dry"]
+    )
+    assert exit_code == 1
+    err = capsys.readouterr().err
+    assert "ERROR:" in err
+    assert (
+        "no privilege escalation available on ubuntu26: "
+        "none of sudo, su is installed"
+    ) in err
+    assert "Traceback" not in err
 
 
 def test_empty_driver_error_uses_exception_type(
@@ -398,8 +434,8 @@ def test_wave_dry_runs_one_wave_preview(
     assert driver.calls == []  # the two-phase driver is never called
     out = capsys.readouterr().out
     assert (
-        "--> Preview (wave driver, --dry: resolves fact barriers; stops at the "
-        "first barrier it cannot resolve):"
+        "--> Preview (wave driver, --dry: best-effort full preview; facts "
+        "resolved, barriers assumed or marked unknown):"
         in out
     )
     assert "unknown until run" in out
@@ -416,7 +452,7 @@ def test_wave_dry_passes_inventory_and_deploy(valid_inventory, waves_driver):
     assert callable(call["deploy"])
 
 
-def test_runner_execute_waves_previews_fact_barriers_when_dry(monkeypatch):
+def test_runner_execute_waves_requests_full_preview_when_dry(monkeypatch):
     import asyncio
 
     from reemote_cli import runner
@@ -424,12 +460,12 @@ def test_runner_execute_waves_previews_fact_barriers_when_dry(monkeypatch):
     calls = []
 
     async def fake_run_waves(
-        inventory, deploy, *, dry=False, preview_fact_barriers=False
+        inventory, deploy, *, dry=False, preview_barriers=False
     ):
         calls.append(
             {
                 "dry": dry,
-                "preview_fact_barriers": preview_fact_barriers,
+                "preview_barriers": preview_barriers,
             }
         )
         return "report", []
@@ -448,8 +484,8 @@ def test_runner_execute_waves_previews_fact_barriers_when_dry(monkeypatch):
         [],
     )
     assert calls == [
-        {"dry": True, "preview_fact_barriers": True},
-        {"dry": False, "preview_fact_barriers": False},
+        {"dry": True, "preview_barriers": True},
+        {"dry": False, "preview_barriers": False},
     ]
 
 
@@ -479,7 +515,174 @@ def test_wave_yes_runs_apply_without_prompt(
     assert "Detected changes" not in out
 
 
-def test_wave_default_previews_labels_partial_and_runs_apply(
+def _noop_op(ctx):
+    """Minimal async-generator operation for constructed preview records."""
+    if False:
+        yield None
+
+
+def _real_preview_report() -> WaveReport:
+    """A full-preview report with assumed, estimated and truncated records."""
+    return WaveReport(
+        records=[
+            StageRecord(
+                wave=0,
+                scope=(),
+                host="web1",
+                planned=PlannedOperation(
+                    request=OperationRequest(func=_noop_op, name="Put config"),
+                    changed=True,
+                    reason=(
+                        "file /etc/example/app.conf missing or differs from "
+                        "the local source"
+                    ),
+                    commands=(),
+                ),
+            ),
+            StageRecord(
+                wave=0,
+                scope=(),
+                host="web1",
+                barrier=ActionRequest(
+                    action_cls=Shell, name="Install example"
+                ),
+                outcome=Result(exit_status=0, stdout="", stderr=""),
+                assumed=True,
+            ),
+            StageRecord(
+                wave=1,
+                scope=(),
+                host="web1",
+                planned=PlannedOperation(
+                    request=OperationRequest(
+                        func=_noop_op, name="Enable example"
+                    ),
+                    changed=True,
+                    reason="service state",
+                    commands=(),
+                ),
+                estimated=True,
+            ),
+            StageRecord(
+                wave=1,
+                scope=(),
+                host="web1",
+                barrier=CheckpointRequest(name="configure done"),
+                outcome=ApplyReport(
+                    log=[
+                        LogEntry(
+                            host="web1",
+                            name="Enable example",
+                            changed=True,
+                            reason="service state",
+                        )
+                    ]
+                ),
+                assumed=True,
+                estimated=True,
+            ),
+            StageRecord(
+                wave=1,
+                scope=(),
+                host="web1",
+                truncated=(
+                    "AttributeError: 'NoneType' object has no attribute "
+                    "'encode'"
+                ),
+            ),
+        ],
+        wave_ids=[0, 1],
+        dry=True,
+        preview_barriers=True,
+    )
+
+
+def _real_apply_report() -> WaveReport:
+    """An applied report whose tree carries no preview markers."""
+    return WaveReport(
+        records=[
+            StageRecord(
+                wave=0,
+                scope=(),
+                host="ubuntu26",
+                log=LogEntry(
+                    host="ubuntu26",
+                    name="Update apt repositories",
+                    changed=True,
+                    reason="no fact read",
+                ),
+            )
+        ],
+        wave_ids=[0],
+    )
+
+
+class _ReportWavesDriver:
+    """``execute_waves`` stand-in returning prepared real ``WaveReport``s."""
+
+    def __init__(self, *reports):
+        self.reports = list(reports)
+        self.calls = []
+
+    async def __call__(
+        self, inventory, deploy, dry=False, *, on_trace=None
+    ):
+        self.calls.append({"dry": dry})
+        return self.reports.pop(0), []
+
+
+def test_wave_dry_real_preview_marks_assumptions_at_verbosity_zero(
+    valid_inventory, monkeypatch, capsys
+):
+    stub = _ReportWavesDriver(_real_preview_report())
+    monkeypatch.setattr(main_module, "execute_waves", stub)
+    exit_code = main(
+        ["wave", str(valid_inventory), "cargo.provision", "--dry"]
+    )
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert (
+        "--> Preview (wave driver, --dry: best-effort full preview; facts "
+        "resolved, barriers assumed or marked unknown):"
+    ) in out
+    assert "    barrier: Install example (assumed)" in out
+    assert "assumed exit 0 (not run)" not in out
+    assert "would notify" not in out
+    assert "web1: Enable example" in out
+    assert "[changed: service state] (estimated)" in out
+    assert "    barrier: configure done (assumed) (estimated)" in out
+    assert (
+        "    preview stopped after assumed barrier: "
+        "AttributeError: 'NoneType' object has no attribute 'encode'"
+    ) in out
+
+
+def test_wave_dry_real_preview_shows_assumed_outcomes_with_verbose(
+    valid_inventory, monkeypatch, capsys
+):
+    stub = _ReportWavesDriver(_real_preview_report())
+    monkeypatch.setattr(main_module, "execute_waves", stub)
+    exit_code = main(
+        ["wave", "-v", str(valid_inventory), "cargo.provision", "--dry"]
+    )
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "web1: Enable example" in out
+    assert "[changed: service state] (estimated)" in out
+    assert (
+        "    barrier: Install example → assumed exit 0 (not run)" in out
+    )
+    assert (
+        "    barrier: configure done → would notify 1 host (assumed) "
+        "(estimated)"
+    ) in out
+    assert (
+        "    preview stopped after assumed barrier: "
+        "AttributeError: 'NoneType' object has no attribute 'encode'"
+    ) in out
+
+
+def test_wave_default_previews_labels_best_effort_and_runs_apply(
     valid_inventory, waves_driver, capsys, monkeypatch
 ):
     answers = iter(["y"])
@@ -497,14 +700,57 @@ def test_wave_default_previews_labels_partial_and_runs_apply(
     assert [call["dry"] for call in waves_driver.calls] == [True, False]
     out = capsys.readouterr().out
     assert (
-        "partial preview: resolves fact barriers; stops at the first barrier "
-        "it cannot resolve"
+        "--> Detected changes (best-effort preview; lines after an assumed "
+        "barrier are estimated):"
     ) in out
-    assert "skip this step with -y" in out
-    assert "first barrier it cannot resolve" in out
+    assert (
+        "Best-effort preview displayed above (assumed barriers are marked; the "
+        "apply pass starts from wave 0 and may differ), skip this step with -y"
+    ) in out
     assert any("Execute?" in prompt for prompt in prompts)
     assert "--> Wave tree (apply phase):" in out
     assert "--> Results:" in out
+
+
+def test_wave_preview_real_report_then_apply_tree_is_unmarked(
+    valid_inventory, monkeypatch, capsys
+):
+    prompts = []
+
+    def accept(prompt):
+        prompts.append(prompt)
+        return "y"
+
+    monkeypatch.setattr("builtins.input", accept)
+    stub = _ReportWavesDriver(_real_preview_report(), _real_apply_report())
+    monkeypatch.setattr(main_module, "execute_waves", stub)
+    exit_code = main(
+        ["wave", str(valid_inventory), "cargo.provision"]
+    )
+    assert exit_code == 0
+    assert [call["dry"] for call in stub.calls] == [True, False]
+    out = capsys.readouterr().out
+    assert (
+        "--> Detected changes (best-effort preview; lines after an assumed "
+        "barrier are estimated):"
+    ) in out
+    assert (
+        "Best-effort preview displayed above (assumed barriers are marked; the "
+        "apply pass starts from wave 0 and may differ), skip this step with -y"
+    ) in out
+    assert any("Execute?" in prompt for prompt in prompts)
+    preview_part, apply_part = out.split(
+        "--> Wave tree (apply phase):", 1
+    )
+    assert "    barrier: Install example (assumed)" in preview_part
+    assert "(estimated)" in preview_part
+    assert "preview stopped after assumed barrier" in preview_part
+    assert "(assumed)" not in apply_part
+    assert "(estimated)" not in apply_part
+    assert "unknown until run" not in apply_part
+    assert "preview stopped after assumed barrier" not in apply_part
+    assert "ubuntu26: Update apt repositories" in apply_part
+    assert "--> Results:" in apply_part
 
 
 def test_wave_default_decline_executes_nothing(
@@ -517,6 +763,10 @@ def test_wave_default_decline_executes_nothing(
     assert exit_code == 0
     assert [call["dry"] for call in waves_driver.calls] == [True]
     out = capsys.readouterr().out
+    assert (
+        "--> Detected changes (best-effort preview; lines after an assumed "
+        "barrier are estimated):"
+    ) in out
     assert "Aborted: no changes were executed." in out
     assert "Wave tree (apply phase)" not in out
 
@@ -1518,3 +1768,263 @@ def test_wave_tree_omits_generated_commands_at_every_verbosity(
         [False],
         [False],
     ]
+
+
+# ---------------------------------------------------------------------------
+# --format {text,json}
+# ---------------------------------------------------------------------------
+
+
+LOCAL_NOISY_SOURCE = """\
+from collections.abc import Generator
+from typing import Any
+
+from reemote import Deploy, Host, Shell, StageItem, act, checkpoint
+
+print("load noise")
+
+
+def hello() -> Deploy:
+    print("factory noise")
+
+    def deploy(host: Host) -> Generator[StageItem, Any]:
+        yield act(Shell, command="cat /tmp/before", name="Read before")
+        print("body noise")
+        yield checkpoint("after resume")
+
+    return deploy
+"""
+
+
+def _json_noisy_report() -> WaveReport:
+    """A full-preview report with an unknown barrier and a truncation."""
+    return WaveReport(
+        records=[
+            StageRecord(
+                wave=0,
+                scope=("web",),
+                host="web1",
+                planned=PlannedOperation(
+                    request=OperationRequest(
+                        func=_noop_op, name="Put config", sudo=True
+                    ),
+                    changed=True,
+                    reason="file changed",
+                    commands=(),
+                ),
+            ),
+            StageRecord(
+                wave=1,
+                scope=("web",),
+                host="web1",
+                barrier=ActionRequest(
+                    action_cls=Shell, name="Bespoke"
+                ),
+                unknown=True,
+            ),
+            StageRecord(
+                wave=2,
+                scope=("web",),
+                host="web2",
+                truncated="RuntimeError: boom",
+            ),
+        ],
+        wave_ids=[0, 1, 2],
+        dry=True,
+        preview_barriers=True,
+    )
+
+
+def test_wave_dry_format_json_prints_one_parseable_plan(
+    valid_inventory, monkeypatch, capsys
+):
+    report = _json_noisy_report()
+    stub = _ReportWavesDriver(report)
+    monkeypatch.setattr(main_module, "execute_waves", stub)
+    exit_code = main(
+        [
+            "wave",
+            str(valid_inventory),
+            "cargo.provision",
+            "--dry",
+            "--format",
+            "json",
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == execution_plan(report)
+    assert captured.out == format_execution_plan(report) + "\n"
+    assert "--> " not in captured.out
+    assert captured.err == ""
+    assert [call["dry"] for call in stub.calls] == [True]
+    assert stub.calls and len(stub.calls) == 1
+    plan = json.loads(captured.out)
+    assert plan["schema"] == "reemote.plan/v1"
+    assert plan["phase"] == "preview"
+    assert plan["preview"] == {
+        "barriers": "assumed",
+        "complete": False,
+        "assumption_free": False,
+        "assumed_barriers": 0,
+        "unknown_barriers": 1,
+        "truncated_hosts": ["web2"],
+    }
+    assert [record["kind"] for record in plan["records"]] == [
+        "step",
+        "barrier",
+        "truncated",
+    ]
+
+
+def test_wave_dry_format_text_matches_existing_output(
+    valid_inventory, waves_driver, capsys
+):
+    exit_code = main(
+        ["wave", str(valid_inventory), "cargo.provision", "--dry"]
+    )
+    assert exit_code == 0
+    default_out = capsys.readouterr().out
+
+    exit_code = main(
+        [
+            "wave",
+            str(valid_inventory),
+            "cargo.provision",
+            "--dry",
+            "--format",
+            "text",
+        ]
+    )
+    assert exit_code == 0
+    text_out = capsys.readouterr().out
+    assert text_out == default_out
+    assert text_out.startswith(main_module.WAVES_DRY_HEADING)
+    assert "unknown until run" in text_out
+
+
+def test_wave_format_json_redirects_factory_and_body_prints(
+    valid_inventory, monkeypatch, capsys
+):
+    report = _json_noisy_report()
+
+    async def noisy_factory(wave_name, inventory, overrides):
+        print("factory noise")
+
+        def deploy(host):
+            if False:
+                yield None
+
+        return deploy
+
+    async def noisy_waves(inventory, deploy, dry=False, *, on_trace=None):
+        print("body noise")
+        return report, []
+
+    monkeypatch.setattr(main_module, "make_wave_deploy", noisy_factory)
+    monkeypatch.setattr(main_module, "execute_waves", noisy_waves)
+    exit_code = main(
+        [
+            "wave",
+            str(valid_inventory),
+            "cargo.provision",
+            "--dry",
+            "--format",
+            "json",
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == execution_plan(report)
+    assert "-->" not in captured.out
+    for noise in ("factory noise", "body noise"):
+        assert noise not in captured.out
+        assert noise in captured.err
+
+
+@pytest.mark.parametrize("yes_flag", [False, True])
+def test_local_format_json_redirects_real_body_prints_after_assumed_barrier(
+    tmp_path, valid_inventory, monkeypatch, capsys, yes_flag
+):
+    """A real generator resumed past an assumed barrier keeps its prints on stderr."""
+    wave_path = tmp_path / "noisy.py"
+    wave_path.write_text(LOCAL_NOISY_SOURCE, encoding="utf-8")
+
+    real_run_waves = runner_module.run_waves
+    seen_calls = []
+
+    async def tracking_run_waves(inventory, deploy, **kwargs):
+        seen_calls.append(kwargs)
+        return await real_run_waves(inventory, deploy, **kwargs)
+
+    async def fail_shell_process(*args, **kwargs):
+        raise AssertionError("Shell.process ran during an assumed preview")
+
+    def forbid_prompt(*args, **kwargs):
+        raise AssertionError("JSON preview prompted for confirmation")
+
+    monkeypatch.setattr(runner_module, "run_waves", tracking_run_waves)
+    monkeypatch.setattr(Shell, "process", fail_shell_process)
+    monkeypatch.setattr(main_module, "confirm", forbid_prompt)
+
+    argv = [
+        "local",
+        str(valid_inventory),
+        str(wave_path),
+        "hello",
+        "--dry",
+        "--format",
+        "json",
+    ]
+    if yes_flag:
+        argv.append("--yes")
+    exit_code = main(argv)
+
+    assert exit_code == 0
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["dry"] is True
+    assert seen_calls[0]["preview_barriers"] is True
+    captured = capsys.readouterr()
+    plan = json.loads(captured.out)
+    assert plan["schema"] == "reemote.plan/v1"
+    assert plan["phase"] == "preview"
+    assert plan["preview"]["barriers"] == "assumed"
+    assert plan["hosts"]
+    assert "-->" not in captured.out
+    labels = [r.get("label") for r in plan["records"] if r["kind"] == "barrier"]
+    # Reaching the post-print checkpoint proves the body resumed past the
+    # assumed Shell barrier and executed print("body noise").
+    assert "Read before" in labels
+    assert "after resume" in labels
+    assert labels.index("after resume") > labels.index("Read before")
+    for noise in ("load noise", "factory noise", "body noise"):
+        assert noise not in captured.out
+        assert noise in captured.err
+
+
+def test_format_json_keeps_trace_on_stderr(
+    valid_inventory, monkeypatch, capsys
+):
+    report = _json_noisy_report()
+
+    async def traced_waves(inventory, deploy, dry=False, *, on_trace=None):
+        _emit_trace_events(on_trace)
+        return report, []
+
+    monkeypatch.setattr(main_module, "execute_waves", traced_waves)
+    exit_code = main(
+        [
+            "wave",
+            "-v",
+            str(valid_inventory),
+            "cargo.provision",
+            "--dry",
+            "--format",
+            "json",
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == execution_plan(report)
+    assert "Loaded fact cargo.CargoPackages" in captured.err
+    assert "Loaded fact" not in captured.out

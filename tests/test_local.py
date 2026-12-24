@@ -135,6 +135,14 @@ class StubWavesDriver:
         return report, []
 
 
+def test_wave_dry_heading_keeps_preview_wave_driver_prefix():
+    # The StubWavesDriver CLI tests in this module assert only this stable
+    # prefix, so the wording after it may follow the preview semantics.
+    assert main_module.WAVES_DRY_HEADING.startswith(
+        "--> Preview (wave driver"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Loading, overrides and role binding
 # ---------------------------------------------------------------------------

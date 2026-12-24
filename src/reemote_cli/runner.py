@@ -76,12 +76,14 @@ async def execute_waves(
     a control call) the parked barriers run concurrently before each generator
     is resumed with its own result.
 
-    ``dry=True`` is a partial preview that resolves read-only fact barriers
-    (``preview_fact_barriers=True``): fact probes may contact hosts over SSH,
-    planning continues with the values they return, and each host stops at
-    the first barrier it cannot resolve without applying (an action,
-    checkpoint or control barrier), recorded as unknown. No command that
-    mutates a host is sent.
+    ``dry=True`` is a best-effort full preview (``preview_barriers=True``):
+    fact barriers are resolved (they may contact hosts over SSH), derived
+    checkpoints continue, and action/control barriers are resumed with their
+    stand-in values so planning continues past them; every line after an
+    assumption is marked estimated, a barrier whose stand-in cannot be
+    derived stays unknown, and a host whose body fails after an assumption is
+    truncated with the reason recorded. No action or control runs and no
+    command that mutates a host is sent.
 
     Returns the ``(report, hosts)`` pair ``reemote.run_waves`` produces:
     ``report`` is the ``WaveReport`` whose ``tree()`` renders the wave tree,
@@ -91,7 +93,7 @@ async def execute_waves(
     """
     with _tracing(on_trace):
         return await run_waves(
-            inventory, deploy, dry=dry, preview_fact_barriers=dry
+            inventory, deploy, dry=dry, preview_barriers=dry
         )
 
 

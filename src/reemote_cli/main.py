@@ -45,16 +45,23 @@ and operations:
 
    The deploy drivers share the same mode flow:
 
-   - ``--dry``: preview only, print it, exit.
+   - ``--dry``: preview only, print it, exit. With ``--format json`` on
+     ``wave``/``local`` stdout carries only the machine-readable execution-plan
+     JSON document (``reemote.plan.format_execution_plan``); user ``print()``
+     calls in module, factory and generator bodies are redirected to stderr so
+     the document stays parseable.
    - ``--yes``: run immediately, without the change check.
    - otherwise: preview first, print it as the detected changes and
      prompt (pyinfra's "skip this step with -y"); a declined prompt exits
      without executing, an accepted one runs the apply pass.
 
-   The wave driver has no plan/apply split: its ``dry=True`` call resolves
-   read-only fact barriers (``preview_fact_barriers=True``) and stops each
-   host at the first barrier it cannot resolve without applying, so the
-   wave-driver preview is labelled as partial and the prompt says so.
+   The wave driver has no plan/apply split: its ``dry=True`` call runs a
+   best-effort full preview (``preview_barriers=True``) that resolves fact
+   barriers, derives checkpoints, resumes action and control barriers with
+   stand-in values and marks assumptions (downstream lines estimated); it
+   stops or truncates a host only when a stand-in cannot be derived or a
+   resumed body fails after an assumption, so the wording never claims the
+   preview is the apply pass.
 
    Every driver call also carries the ``-v``/``--verbose`` trace plumbing:
    a ``TracePrinter`` for the parsed verbosity is passed as the runner's
@@ -67,9 +74,11 @@ and operations:
    matching pyinfra, and keeping stdout clean for ``fact``'s JSON block.
    The apply log and wave tree omit generated ``$ command`` lines; raw
    commands appear only in the ``-vv`` trace (and failed-command output at any
-   verbosity). In the wave tree, ``-v`` also shows resolved barrier outcomes
-   (fact values and action results); without it a resolved barrier renders as
-   just its label.
+   verbosity). In the wave tree, ``-v`` also shows resolved and assumed barrier
+   outcomes (fact values, action results and control stand-in reprs); without
+   it a resolved or assumed barrier renders as just its label, while the
+   preview markers -- ``(assumed)``, ``(estimated)``, ``unknown until run``
+   and the truncation line -- are always shown.
 
 Every step runs inside a ``try`` block in ``main`` that turns the typed
 errors -- from the CLI's own loading and from reemote's execution on either
@@ -78,6 +87,7 @@ unexpected bug still shows its traceback.
 """
 
 import asyncio
+import contextlib
 import json
 import sys
 
@@ -93,8 +103,10 @@ from reemote import (
     PrivilegeError,
     RoleRecursionError,
     RoleVarsError,
+    format_execution_plan,
     format_results,
 )
+from reemote.hosts import PrivilegeUnavailableError
 
 from reemote_cli.cli import parse_args
 from reemote_cli.errors import ReemoteCliError
@@ -118,14 +130,14 @@ from reemote_cli.waves import make_wave_deploy
 # The typed errors reemote raises while running a deploy, on the two-phase
 # ``run`` path and the ``run_waves`` path alike: a failed or missing command,
 # an unreachable host, a connection timeout in a barrier action, a privilege
-# problem, an operation whose prerequisites are missing, a deploy body that
-# broke the yield contract, a role that recursed, an action called from inside
-# a deploy, or a bad role variable. Each typed error's message names the host
-# and the cause, so printing it is the whole report. Plain ``ValueError``/
-# ``TypeError`` are deliberately NOT in this tuple: role-body hard errors and
-# pydantic's ``ValidationError`` are caught only at the driver boundary in
-# ``_call_driver``, so a bug of either type in CLI-side code still surfaces as
-# a traceback.
+# problem (or no escalation tool available), an operation whose prerequisites
+# are missing, a deploy body that broke the yield contract, a role that
+# recursed, an action called from inside a deploy, or a bad role variable.
+# Each typed error's message names the host and the cause, so printing it is
+# the whole report. Plain ``ValueError``/``TypeError`` are deliberately NOT
+# in this tuple: role-body hard errors and pydantic's ``ValidationError`` are
+# caught only at the driver boundary in ``_call_driver``, so a bug of either
+# type in CLI-side code still surfaces as a traceback.
 DEPLOY_ERRORS = (
     ActionInDeployError,
     CommandError,
@@ -136,6 +148,7 @@ DEPLOY_ERRORS = (
     InventoryError,
     OperationError,
     PrivilegeError,
+    PrivilegeUnavailableError,
     RoleRecursionError,
     RoleVarsError,
 )
@@ -152,20 +165,23 @@ DETECTED_CHANGES_NOTE = (
 )
 
 # Wave-driver headings and prompt. The wave driver has no plan/apply window,
-# so a dry run resolves read-only fact barriers and stops at the first barrier
-# it cannot resolve without applying; the wording never claims that all
-# changes were detected.
+# so a dry run is a best-effort full preview: fact barriers are resolved,
+# derived checkpoints continue and action/control barriers resume with
+# stand-in values (marked assumed, downstream lines marked estimated); it
+# stops or truncates a host only when a stand-in cannot be derived or a
+# resumed body fails after an assumption. The wording never claims that all
+# changes were detected or that the apply pass matches the preview.
 WAVES_DRY_HEADING = (
-    "--> Preview (wave driver, --dry: resolves fact barriers; stops at the "
-    "first barrier it cannot resolve):"
+    "--> Preview (wave driver, --dry: best-effort full preview; facts "
+    "resolved, barriers assumed or marked unknown):"
 )
 WAVES_PREVIEW_HEADING = (
-    "--> Detected changes (partial preview: resolves fact barriers; stops at "
-    "the first barrier it cannot resolve):"
+    "--> Detected changes (best-effort preview; lines after an assumed "
+    "barrier are estimated):"
 )
 WAVES_PROMPT = (
-    "Partial preview displayed above (resolves fact barriers; stops at the "
-    "first barrier it cannot resolve), skip this step with -y"
+    "Best-effort preview displayed above (assumed barriers are marked; the "
+    "apply pass starts from wave 0 and may differ), skip this step with -y"
 )
 WAVES_LOG_HEADING = "--> Wave tree (apply phase):"
 
@@ -249,16 +265,35 @@ async def async_main(args) -> int:
             operation_display_name(args.operation_name),
         )
     elif args.action == "wave":
-        deploy = await make_wave_deploy(
-            args.wave_name, inventory, args.overrides
-        )
+        if getattr(args, "format", "text") == "json":
+            # A wave factory body (and, for local, the module itself) may
+            # print before waves_flow starts; keep stdout for the JSON plan.
+            with contextlib.redirect_stdout(sys.stderr):
+                deploy = await make_wave_deploy(
+                    args.wave_name, inventory, args.overrides
+                )
+        else:
+            deploy = await make_wave_deploy(
+                args.wave_name, inventory, args.overrides
+            )
     elif args.action == "local":
-        deploy = await make_local_wave_deploy(
-            args.deploy_file,
-            args.deploy_function,
-            inventory,
-            args.overrides,
-        )
+        if getattr(args, "format", "text") == "json":
+            # Module-level and factory prints (module exec_module included)
+            # happen here, before waves_flow; keep stdout for the JSON plan.
+            with contextlib.redirect_stdout(sys.stderr):
+                deploy = await make_local_wave_deploy(
+                    args.deploy_file,
+                    args.deploy_function,
+                    inventory,
+                    args.overrides,
+                )
+        else:
+            deploy = await make_local_wave_deploy(
+                args.deploy_file,
+                args.deploy_function,
+                inventory,
+                args.overrides,
+            )
 
     if args.action == "fact":
         return await fact_flow(inventory, fact_cls, fact_kwargs, args)
@@ -344,18 +379,34 @@ async def run_flow(inventory: list[dict], deploy, args) -> int:
 async def waves_flow(inventory: list[dict], deploy, args) -> int:
     """Execute ``deploy`` through the barrier-aware ``run_waves`` driver.
 
-    Resolved barrier outcomes appear in the wave tree only at ``-v``. Generated
-    ``$ command`` lines are omitted from the tree; the full command stream is
-    the ``-vv`` trace.
+    The dry/preview pass is a best-effort full preview: fact barriers are
+    resolved, checkpoints derived and action/control barriers resumed with
+    stand-in values. When present, ``(assumed)``, ``(estimated)``, ``unknown
+    until run`` and truncation markers are always shown in the tree (never
+    hidden by verbosity). Resolved and assumed barrier outcomes appear only
+    at ``-v``. Generated ``$ command`` lines are omitted from the tree; the
+    full command stream is the ``-vv`` trace.
     """
     verbosity = getattr(args, "verbosity", 0)
     trace = TracePrinter(verbosity)
     show_outcomes = verbosity >= 1
     if args.dry:
-        # Partial preview: read-only fact barriers are resolved so planning
-        # continues with their values, and each host stops at the first
-        # barrier it cannot resolve without applying (marked unknown). No
-        # command that mutates a host is sent.
+        # Best-effort full preview: fact barriers are resolved, checkpoints
+        # derived and action/control barriers resumed with stand-in values
+        # (assumed, not executed), marking downstream lines estimated. A
+        # barrier whose stand-in cannot be derived stays unknown and a host
+        # failing after an assumption is truncated with the reason; no
+        # action or control runs and no command that mutates a host is sent.
+        if getattr(args, "format", "text") == "json":
+            # Full pass-through executes generator bodies that may print();
+            # keep stdout for the single JSON plan document (traces already
+            # go to stderr through TracePrinter).
+            with contextlib.redirect_stdout(sys.stderr):
+                report, _ = await _call_driver(
+                    execute_waves(inventory, deploy, dry=True, on_trace=trace)
+                )
+            print(format_execution_plan(report))
+            return 0
         report, _ = await _call_driver(
             execute_waves(inventory, deploy, dry=True, on_trace=trace)
         )
@@ -364,10 +415,9 @@ async def waves_flow(inventory: list[dict], deploy, args) -> int:
         return 0
 
     if not args.yes:
-        # The preview is partial by nature (it resolves fact barriers and
-        # stops at the first barrier it cannot resolve without applying), and
-        # the apply pass starts from wave 0 again -- it is not a
-        # determinism-checked plan. Label it honestly before asking.
+        # The preview is best-effort (assumptions are marked and downstream
+        # lines estimated), and the apply pass starts from wave 0 again -- it
+        # is not a determinism-checked plan. Label it honestly before asking.
         report, _ = await _call_driver(
             execute_waves(inventory, deploy, dry=True, on_trace=trace)
         )

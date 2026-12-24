@@ -52,7 +52,7 @@ runs operations against an inventory of hosts.
 
 | Action | Description |
 | ------ | ----------- |
-| `wave` | Run one named reusable wave from reemote's `reemote.waves` package through the `run_waves` driver, e.g. `cargo.provision` (`--dry` is a partial preview that resolves read-only fact barriers and stops at the first barrier it cannot resolve without applying). The `roles` namespace resolves directly against `reemote.roles`, e.g. `roles.apache`. Wave modules receive the same validation as `local` files (optional `__all__` exports, the wave signature, `VarsSet` checking and the strict deploy requirement); only the source of the wave differs. |
+| `wave` | Run one named reusable wave from reemote's `reemote.waves` package through the `run_waves` driver, e.g. `cargo.provision` (`--dry` is a best-effort full preview: facts are resolved, barriers are assumed or marked unknown, and lines after an assumed barrier are marked estimated). The `roles` namespace resolves directly against `reemote.roles`, e.g. `roles.apache`. Wave modules receive the same validation as `local` files (optional `__all__` exports, the wave signature, `VarsSet` checking and the strict deploy requirement); only the source of the wave differs. |
 | `local` | Run one wave defined in a local Python file through the `run_waves` driver (same `--dry`/`--yes`/prompt flow as `wave`). The file may declare `__all__` listing the wave (and its pydantic variables class when the wave declares `VarsSet`); a file without `__all__` is accepted; the wave must be `def wave()` or `def wave(v: VarsSet[Model])`, and the callable it returns must take one positional parameter; annotations are optional, but when present must be `-> Deploy` on the wave, `host: Host` on the deploy and `-> Generator[StageItem, Any]` as its return (a third generator output type is accepted). The wave name is the inventory `roles` key and `-D` overrides its fields; a wave without `VarsSet` takes no variables and rejects `-D` overrides. |
 | `fact` | Gather one reemote fact on every inventory host and print the results as one host-keyed JSON block. Read-only: no confirmation prompt, and `--dry`/`--yes` are rejected as a usage error. |
 | `operation` | Run one reemote operation on every inventory host through the two-phase `run` driver. |
@@ -75,8 +75,9 @@ runs operations against an inventory of hosts.
 | `-h`, `--help` | Show the help message and exit. |
 | `--version` | Show the program version and exit. |
 | `-y`, `--yes` | Execute immediately without prompt or checking for changes (`wave`, `local`, `operation`; rejected by `fact`). |
-| `--dry` | Run only the planning/preview phase; send no mutating commands (`wave`, `local`, `operation`; rejected by `fact`). |
-| `-v`, `--verbose` | Increase verbosity, repeatable and cumulative like pyinfra: `-v` prints loaded facts (`[host] Loaded fact MODULE.FACT`) and resolved barrier outcomes in the `wave`/`local` tree, `-vv` adds executed commands (`[host] >>> command`, for shell commands, transfers and waits) and `-vvv` adds their stdout/stderr output. A failed command always prints its command line and output at any verbosity. Accepted by every action. |
+| `--dry` | Run only the planning/preview phase; send no mutating commands (`wave`, `local`, `operation`; rejected by `fact`). For `wave`/`local` it runs a best-effort full preview: fact barriers are resolved, action and control barriers are resumed with stand-in values marked assumed (a barrier whose stand-in cannot be derived stays `unknown until run`), and lines after an assumed barrier are marked estimated. |
+| `--format {text,json}` | Output format, default `text` (the existing plain-text output). `json` is accepted only for `wave` and `local` together with `--dry`: stdout carries one deterministic machine-readable execution-plan JSON document (schema `reemote.plan/v1`, no heading), while module, factory and generator `print()` calls and `-v` traces go to stderr. It never prompts or applies, and exits 0 even when the preview is incomplete or not assumption-free; any other combination is a usage error (exit 2). |
+| `-v`, `--verbose` | Increase verbosity, repeatable and cumulative like pyinfra: `-v` prints loaded facts (`[host] Loaded fact MODULE.FACT`) and resolved and assumed barrier outcomes in the `wave`/`local` tree, `-vv` adds executed commands (`[host] >>> command`, for shell commands, transfers and waits) and `-vvv` adds their stdout/stderr output. A failed command always prints its command line and output at any verbosity. Accepted by every action. |
 | `-D KEY=VALUE`, `--define KEY=VALUE` | Set a call-site role variable override (`wave`/`local`) or a fact/operation parameter (`fact`/`operation`). Repeatable; split on the first `=` only; a missing `=` or empty key is a usage error (exit 2). |
 
 Verbosity is cumulative, like pyinfra's `-v`/`-vv`/`-vvv`. Trace lines are plain
@@ -181,11 +182,11 @@ reemote wave inventory.json cargo.provision -D present=True
 Resolves the reusable `cargo.provision` wave from reemote's `reemote.waves` package,
 reads its `VarsSet[CargoProvisionVars]` role-variable model, resolves
 `present=True` for every inventory host, and runs the wave through
-`run_waves`: it previews up to the first barrier it cannot resolve without
-applying (resolving read-only fact barriers first) and prompts unless `--yes`
-is given, then installs cargo (rustup on Ubuntu 24+, plain cargo on older
-Ubuntu, RedHat and Alpine) and prints the apply-phase wave tree and results
-summary.
+`run_waves`: it runs a best-effort full preview (fact barriers resolved, action
+and control barriers assumed with marked stand-ins, lines after an assumed
+barrier marked estimated) and prompts unless `--yes` is given, then installs
+cargo (rustup on Ubuntu 24+, plain cargo on older Ubuntu, RedHat and Alpine)
+and prints the apply-phase wave tree and results summary.
 `present` defaults to
 `True` and can also be set per host in the inventory under
 `roles["cargo.provision"]`; a `-D` override wins over both.
@@ -201,11 +202,14 @@ host without prompting, printing the apply-phase wave tree and results summary.
 reemote wave inventory.json cargo.provision --dry
 ```
 
-Runs a partial preview of the wave and prints the wave tree: read-only fact
-barriers are resolved and planning continues with their values, stopping at
-the first barrier it cannot resolve without applying, which is shown as
-`unknown until run`. No mutating command is sent; on success the exit status
-is 0.
+Runs a best-effort full preview of the wave and prints the wave tree: fact
+barriers are resolved, checkpoints are derived, and action and control
+barriers are resumed with stand-in values, each marked `(assumed)` with the
+lines after it marked `(estimated)`; a barrier whose stand-in cannot be
+derived is shown as `unknown until run`, and a host whose body fails after an
+assumption is truncated with the reason recorded. No action, control or
+mutating command runs; on success (even with assumed, estimated, unknown or
+truncated lines) the exit status is 0.
 
 ```
 reemote wave inventory.json roles.apache -D listen_port=8080 --dry
@@ -213,9 +217,22 @@ reemote wave inventory.json roles.apache -D listen_port=8080 --dry
 
 Runs the `roles` namespace directly against `reemote.roles`: `roles.apache`
 resolves `reemote.roles.apache.apache`, reads its `VarsSet[ApacheVars]` model
-and runs the same partial preview without an intermediate `waves` re-export.
+and runs the same best-effort full preview without an intermediate `waves`
+re-export.
 An `async` factory such as `roles.datadog` is awaited while building its
 deploy.
+
+```
+reemote wave inventory.json roles.apache --dry --format json > plan.json
+```
+
+Writes the dry preview to `plan.json` as one machine-readable
+execution-plan JSON document on stdout (no heading), safe to pipe into any
+JSON consumer. `--format json` is only valid for `wave` and `local` with
+`--dry`; user `print()` calls from module, factory and generator bodies and
+`-v` traces are
+redirected to stderr, and the command exits 0 even when the plan records
+assumed, unknown or truncated preview data.
 
 #### `local`
 
@@ -256,9 +273,10 @@ errors omit the offending input value (which may be a secret).
 
 See [docs/cli.md](docs/cli.md) for the complete CLI reference.
 
-Exit status is `0` on success (or when a prompt is declined), `1` on a
-reported error (printed as one `ERROR:` line on stderr), and `2` on a usage
-error.
+Exit status is `0` on success (or when a prompt is declined, or when a
+`--dry --format json` plan is emitted even with assumed, unknown or
+truncated preview data), `1` on a reported error (printed as one `ERROR:`
+line on stderr), and `2` on a usage error.
 
 ## License & Intellectual Property
 
